@@ -67,8 +67,9 @@ export async function getMe() {
 // DASHBOARD
 // ============================================================
 
-export async function getDashboard() {
-  return request('/dashboard')
+export async function getDashboard(eventId) {
+  const qs = eventId ? `?eventId=${eventId}` : ''
+  return request(`/dashboard${qs}`)
 }
 
 // ============================================================
@@ -342,6 +343,10 @@ export async function createOnSpotBilling(payload) {
     method: 'POST',
     body:   JSON.stringify(payload),
   })
+}
+
+export async function deleteOnSpotBilling(purchaseId) {
+  return request(`/on-spot-billing/${purchaseId}`, { method: 'DELETE' })
 }
 
 export async function downloadOnSpotInvoicePdf(purchaseId, invoiceNumber) {

@@ -4,16 +4,18 @@ import { getDashboard }        from '../lib/api'
 import StatCard                from '../components/StatCard'
 
 export default function Dashboard() {
-  const [data,    setData]    = useState(null)
-  const [loading, setLoading] = useState(true)
-  const [error,   setError]   = useState(null)
+  const [data,            setData]            = useState(null)
+  const [selectedEventId, setSelectedEventId] = useState('')
+  const [loading,         setLoading]         = useState(true)
+  const [error,           setError]           = useState(null)
 
   useEffect(() => {
-    getDashboard()
+    setLoading(true)
+    getDashboard(selectedEventId || null)
       .then(setData)
       .catch(err => setError(err.message))
       .finally(() => setLoading(false))
-  }, [])
+  }, [selectedEventId])
 
   return (
     <div style={{ padding: '36px 40px', maxWidth: '1200px' }}>
@@ -49,7 +51,18 @@ export default function Dashboard() {
           </h1>
         </div>
 
-        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <select
+            className="input"
+            value={selectedEventId}
+            onChange={e => setSelectedEventId(e.target.value)}
+            style={{ width: 'auto', minWidth: '210px', padding: '10px 14px', fontSize: '13px', cursor: 'pointer' }}
+          >
+            <option value="">All Events (Overall)</option>
+            {(data?.eventsList || []).map(ev => (
+              <option key={ev.id} value={ev.id}>{ev.name}</option>
+            ))}
+          </select>
           <Link to="/events/new" className="btn-gold" style={{ fontSize: '13px', padding: '10px 20px' }}>
             + New Event
           </Link>
@@ -100,10 +113,10 @@ export default function Dashboard() {
               highlight
             />
             <StatCard
-              label="E-Tickets Sold"
+              label="E-Tickets Generated / Sold"
               value={data.totalTickets.toLocaleString()}
               icon="🎟️"
-              sub={`${data.scannedTickets} scanned · ${data.voidedTickets ?? 0} voided`}
+              sub={`${data.scannedTickets} entered · ${data.remainingTickets ?? Math.max(0, data.totalTickets - data.scannedTickets - (data.voidedTickets ?? 0))} remaining · ${data.voidedTickets ?? 0} voided`}
             />
             <StatCard
               label="Active Events"
@@ -112,43 +125,44 @@ export default function Dashboard() {
               sub={`${data.totalEvents} total events`}
             />
             <StatCard
-              label="E-Ticket Scan Rate"
+              label="Entry / Scan Rate"
               value={
                 data.totalTickets > 0
                   ? `${Math.round((data.scannedTickets / data.totalTickets) * 100)}%`
                   : '—'
               }
               icon="📷"
-              sub={`${data.scannedTickets} of ${data.totalTickets} scanned`}
+              sub={`${data.scannedTickets} entered of ${data.totalTickets}`}
             />
           </div>
 
-          {/* ── Physical Tickets section (only if any exist) ── */}
-          {data.physicalTickets && data.physicalTickets.total > 0 && (
-            <div style={{ marginBottom: '32px' }}>
+          {/* ── Physical Tickets section ── */}
+          {data.physicalTickets && (
+            <div style={{ marginBottom: '26px' }}>
               <p style={{
                 color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600',
                 letterSpacing: '2px', textTransform: 'uppercase',
                 marginBottom: '12px', marginTop: '8px',
               }}>
-                Physical Tickets
+                Physical Tickets {selectedEventId ? '(Selected Event)' : ''}
               </p>
               <div style={{
                 display:             'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
                 gap:                 '12px',
               }}>
                 {[
-                  { label: 'Total Printed', value: data.physicalTickets.total,    icon: '🖨️', highlight: false },
-                  { label: 'Active / Sold', value: data.physicalTickets.active,   icon: '✅', highlight: false },
-                  { label: 'Scanned',       value: data.physicalTickets.scanned,  icon: '📷', highlight: false },
-                  { label: 'Inactive',      value: data.physicalTickets.inactive, icon: '📋', highlight: false },
-                  { label: 'Voided',        value: data.physicalTickets.voided,   icon: '❌', highlight: false },
+                  { label: 'Total Generated', value: data.physicalTickets.total,     icon: '🖨️' },
+                  { label: 'Active / Sold',   value: data.physicalTickets.active,    icon: '✅' },
+                  { label: 'Entered (Scanned)', value: data.physicalTickets.scanned, icon: '📷' },
+                  { label: 'Remaining Entry', value: data.physicalTickets.remaining ?? Math.max(0, data.physicalTickets.active - data.physicalTickets.scanned), icon: '⏳' },
+                  { label: 'Inactive',        value: data.physicalTickets.inactive,  icon: '📋' },
+                  { label: 'Voided',          value: data.physicalTickets.voided,    icon: '❌' },
                 ].map((s, i) => (
                   <div key={i} style={{
                     background: 'var(--black-2)',
                     border: '1px solid rgba(255,255,255,0.06)',
-                    borderRadius: '10px', padding: '16px 18px',
+                    borderRadius: '10px', padding: '14px 16px',
                     display: 'flex', alignItems: 'center', gap: '12px',
                   }}>
                     <span style={{ fontSize: '20px' }}>{s.icon}</span>
@@ -168,6 +182,65 @@ export default function Dashboard() {
               </div>
             </div>
           )}
+
+          {/* ── Event Passes & On-Spot Billing section ── */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px', marginBottom: '32px' }}>
+            {/* Event Passes Breakdown */}
+            <div style={{
+              background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.06)',
+              borderRadius: '12px', padding: '18px 20px',
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                <p style={{ color: 'var(--gold)', fontSize: '10px', fontWeight: '700', letterSpacing: '2px', textTransform: 'uppercase' }}>
+                  🪪 Event Passes Generated
+                </p>
+                <span style={{ fontFamily: 'var(--font-display)', fontSize: '24px', color: 'var(--white)' }}>
+                  {data.eventPasses?.total ?? 0}
+                </span>
+              </div>
+              {Object.keys(data.eventPasses?.byType || {}).length === 0 ? (
+                <p style={{ color: 'var(--gray-dark)', fontSize: '12px' }}>No passes generated for this selection yet.</p>
+              ) : (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                  {Object.entries(data.eventPasses.byType).map(([type, count]) => (
+                    <div key={type} style={{
+                      background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.08)',
+                      borderRadius: '8px', padding: '6px 12px', fontSize: '12px',
+                    }}>
+                      <span style={{ color: 'var(--gray-light)' }}>{type}: </span>
+                      <strong style={{ color: 'var(--gold)' }}>{count}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* On-Spot Event Day Billing */}
+            <div style={{
+              background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.06)',
+              borderRadius: '12px', padding: '18px 20px',
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                <p style={{ color: 'var(--gold)', fontSize: '10px', fontWeight: '700', letterSpacing: '2px', textTransform: 'uppercase' }}>
+                  💵 On-Spot Event Day Sales
+                </p>
+                <span style={{ fontFamily: 'var(--font-display)', fontSize: '22px', color: 'var(--gold)' }}>
+                  PKR {Number(data.onSpot?.revenue || 0).toLocaleString()}
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                <div style={{ background: 'var(--black-3)', borderRadius: '8px', padding: '8px 14px', fontSize: '12px' }}>
+                  <span style={{ color: 'var(--gray-mid)' }}>Physical Handed: </span>
+                  <strong style={{ color: 'var(--white)' }}>{data.onSpot?.physicalTicketsSold ?? 0} tickets</strong>
+                  <span style={{ color: 'var(--gray-dark)' }}> ({data.onSpot?.physicalCount ?? 0} invoices)</span>
+                </div>
+                <div style={{ background: 'var(--black-3)', borderRadius: '8px', padding: '8px 14px', fontSize: '12px' }}>
+                  <span style={{ color: 'var(--gray-mid)' }}>On-Spot E-Tickets: </span>
+                  <strong style={{ color: '#4ade80' }}>{data.onSpot?.eticketCount ?? 0} orders</strong>
+                </div>
+              </div>
+            </div>
+          </div>
 
           {/* ── Divider ── */}
           <div className="divider" style={{ marginBottom: '36px' }} />

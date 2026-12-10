@@ -11,6 +11,60 @@ import { verifyTicket, getAdminEvents } from '../lib/api'
 // ── Helpers ────────────────────────────────────────────────────
 const SESSION_KEY = 'ft_scan_session'
 
+// Web Audio API sound generator — zero external audio files needed
+let sharedAudioCtx = null
+function getAudioCtx() {
+  if (typeof window === 'undefined') return null
+  if (!sharedAudioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext
+    if (Ctx) sharedAudioCtx = new Ctx()
+  }
+  if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
+    sharedAudioCtx.resume().catch(() => {})
+  }
+  return sharedAudioCtx
+}
+
+function playScanSound(isValid) {
+  try {
+    const ctx = getAudioCtx()
+    if (!ctx) return
+    const now = ctx.currentTime
+
+    if (isValid) {
+      // Pleasant ascending two-tone chime
+      const osc1 = ctx.createOscillator()
+      const gain1 = ctx.createGain()
+      osc1.type = 'sine'
+      osc1.frequency.setValueAtTime(880, now)
+      osc1.frequency.setValueAtTime(1318.5, now + 0.09)
+      gain1.gain.setValueAtTime(0.25, now)
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.28)
+      osc1.connect(gain1)
+      gain1.connect(ctx.destination)
+      osc1.start(now)
+      osc1.stop(now + 0.29)
+    } else {
+      // Urgent double-buzz alert for invalid / already scanned / warning
+      ;[0, 0.16].forEach((offset) => {
+        const osc = ctx.createOscillator()
+        const gain = ctx.createGain()
+        osc.type = 'sawtooth'
+        osc.frequency.setValueAtTime(280, now + offset)
+        osc.frequency.linearRampToValueAtTime(190, now + offset + 0.12)
+        gain.gain.setValueAtTime(0.28, now + offset)
+        gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.14)
+        osc.connect(gain)
+        gain.connect(ctx.destination)
+        osc.start(now + offset)
+        osc.stop(now + offset + 0.15)
+      })
+    }
+  } catch {
+    // Ignore audio errors if blocked by browser policy
+  }
+}
+
 function loadSession() {
   try { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null') }
   catch { return null }
@@ -240,6 +294,28 @@ export default function ScanTicket() {
   const [manualMode, setManualMode] = useState(false)
   const [verifying,  setVerifying]  = useState(false)
 
+  // ── Auto-Scan & Kiosk controls ───────────────────────────────
+  const [autoScan,        setAutoScan]        = useState(false)
+  const autoScanRef       = useRef(false)
+  const [soundEnabled,    setSoundEnabled]    = useState(true)
+  const soundEnabledRef   = useRef(true)
+  const [cooldownMs,      setCooldownMs]      = useState(3500)
+  const cooldownRef       = useRef(3500)
+  const [mirrorVideo,     setMirrorVideo]     = useState(false)
+  const [cameras,         setCameras]         = useState([])
+  const [selectedCamId,   setSelectedCamId]   = useState('')
+  const [flashBanner,     setFlashBanner]     = useState(null)
+  const [liveScans,       setLiveScans]       = useState([])
+  const [selectedScan,    setSelectedScan]    = useState(null)
+  const lastScannedRef    = useRef({ code: '', at: 0 })
+  const verifyingRef      = useRef(false)
+  const flashTimerRef     = useRef(null)
+  const kioskRef          = useRef(null)
+
+  useEffect(() => { autoScanRef.current = autoScan }, [autoScan])
+  useEffect(() => { soundEnabledRef.current = soundEnabled }, [soundEnabled])
+  useEffect(() => { cooldownRef.current = cooldownMs }, [cooldownMs])
+
   // ── jsQR as a REF (not state) — critical for RAF closure correctness.
   // If stored as state, scanFrame captures the value at render time and
   // never sees it update, so QR codes are never detected.
@@ -272,13 +348,24 @@ export default function ScanTicket() {
   useEffect(() => { saveSession(session) }, [session])
 
   // ── Camera ──────────────────────────────────────────────────
-  async function startCamera() {
+  async function startCamera(deviceIdOverride = null) {
     setError(null)
+    getAudioCtx() // unlock audio on user click
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }
-      })
+      const targetDevice = deviceIdOverride || selectedCamId
+      const videoConstraints = targetDevice
+        ? { deviceId: { exact: targetDevice }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        : { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }
+
+      const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints })
       streamRef.current = stream
+
+      // Enumerate available cameras once permission is granted
+      try {
+        const devs = await navigator.mediaDevices.enumerateDevices()
+        setCameras(devs.filter(d => d.kind === 'videoinput'))
+      } catch {}
+
       if (videoRef.current) {
         videoRef.current.srcObject = stream
         await videoRef.current.play()
@@ -312,8 +399,6 @@ export default function ScanTicket() {
     }
 
     // ── Throttle: only run jsQR every 3rd frame (≈20fps instead of 60fps).
-    // jsQR is CPU-heavy; at 60fps it blocks the main thread.
-    // At 20fps the browser stays smooth and a held QR still detects in <150ms.
     frameRef.current = (frameRef.current + 1) % 3
     if (frameRef.current !== 0) {
       rafRef.current = requestAnimationFrame(scanFrame); return
@@ -327,17 +412,27 @@ export default function ScanTicket() {
     const code = qrFn(imageData.data, imageData.width, imageData.height)
 
     if (code && code.data) {
-      stopCamera()
-      handleVerify(code.data)
-      return
+      if (autoScanRef.current) {
+        const now = Date.now()
+        const isDuplicate = lastScannedRef.current.code === code.data && (now - lastScannedRef.current.at) < cooldownRef.current
+        if (!verifyingRef.current && !isDuplicate) {
+          lastScannedRef.current = { code: code.data, at: now }
+          handleVerify(code.data, true)
+        }
+      } else {
+        stopCamera()
+        handleVerify(code.data, false)
+        return
+      }
     }
     rafRef.current = requestAnimationFrame(scanFrame)
   }
 
 
   // ── Verify ──────────────────────────────────────────────────
-  async function handleVerify(qrCode) {
+  async function handleVerify(qrCode, isAuto = false) {
     if (!qrCode.trim()) return
+    verifyingRef.current = true
     setVerifying(true)
     setError(null)
     try {
@@ -367,28 +462,58 @@ export default function ScanTicket() {
       if (!data) {
         data = await verifyTicket(raw)
       }
-      setResult(data)
-      setMode('result')
 
-      // Add to session log — read from ref to avoid stale closure
+      // Play audio feedback (Green chime or Red warning buzz)
+      if (soundEnabledRef.current) {
+        playScanSound(Boolean(data.valid))
+      }
+
+      const t = data.ticket || {}
+      const entry = {
+        id:         `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        ticketType: data.ticketType || 'eticket',
+        seat:       t.seat       || t.seat_number || '—',
+        buyerName:  t.buyerName  || '—',
+        category:   t.category   || '—',
+        event:      t.event      || sessionRef.current?.eventName || '—',
+        valid:      Boolean(data.valid),
+        reason:     data.valid ? 'Verified & Admitted' : (data.message || 'Rejected'),
+        scannedAt:  new Date().toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour12: true }),
+      }
+
+      setLiveScans(prev => [entry, ...prev].slice(0, 100))
+
+      if (isAuto) {
+        if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
+        setFlashBanner({
+          valid:   Boolean(data.valid),
+          title:   data.valid ? 'ADMITTED' : 'REJECTED',
+          message: data.message,
+          name:    t.buyerName || '',
+          detail:  `${t.seat || ''} ${t.category ? `· ${t.category}` : ''}`.trim(),
+        })
+        flashTimerRef.current = setTimeout(() => setFlashBanner(null), 2600)
+      } else {
+        setResult(data)
+        setMode('result')
+      }
+
+      // Add to session log if a session is active
       const activeSession = sessionRef.current
       if (activeSession) {
-        const t = data.ticket || {}
-        const entry = {
-          ticketType: data.ticketType || 'eticket',
-          seat:       t.seat       || t.seat_number || '—',
-          buyerName:  t.buyerName  || '—',
-          category:   t.category   || '—',
-          event:      t.event      || activeSession.eventName,
-          valid:      data.valid,
-          reason:     data.valid ? '' : data.message,
-          scannedAt:  new Date().toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour12: true }),
-        }
         setSession(prev => ({ ...prev, scans: [...prev.scans, entry] }))
       }
     } catch (err) {
-      setError(err.message)
+      if (soundEnabledRef.current) playScanSound(false)
+      if (isAuto) {
+        if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
+        setFlashBanner({ valid: false, title: 'ERROR', message: err.message, name: '', detail: '' })
+        flashTimerRef.current = setTimeout(() => setFlashBanner(null), 2600)
+      } else {
+        setError(err.message)
+      }
     } finally {
+      verifyingRef.current = false
       setVerifying(false)
     }
   }
@@ -429,7 +554,7 @@ export default function ScanTicket() {
 
   // ── Render ───────────────────────────────────────────────────
   return (
-    <div style={{ padding: '36px 40px', maxWidth: '900px' }}>
+    <div ref={kioskRef} style={{ padding: '36px 40px', maxWidth: '1320px', background: 'var(--black)' }}>
 
       {/* ── Page header ── */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '14px', marginBottom: '28px' }}>
@@ -491,17 +616,149 @@ export default function ScanTicket() {
         )}
       </div>
 
+      {/* ── Auto-Scan & Kiosk Toolbar ── */}
+      <div style={{
+        background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.06)',
+        borderRadius: '12px', padding: '14px 18px', marginBottom: '20px',
+        display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '16px', justifyContent: 'space-between',
+      }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '16px' }}>
+          {/* Auto-Scan Mode toggle */}
+          <label style={{
+            display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer',
+            background: autoScan ? 'rgba(245,158,11,0.12)' : 'var(--black-3)',
+            border: autoScan ? '1px solid rgba(245,158,11,0.4)' : '1px solid rgba(255,255,255,0.08)',
+            padding: '7px 12px', borderRadius: '8px',
+          }}>
+            <input
+              type="checkbox"
+              checked={autoScan}
+              onChange={e => {
+                setAutoScan(e.target.checked)
+                getAudioCtx()
+              }}
+              style={{ accentColor: 'var(--gold)', width: '16px', height: '16px', cursor: 'pointer' }}
+            />
+            <span style={{ color: autoScan ? 'var(--gold)' : 'var(--white)', fontSize: '12px', fontWeight: '700' }}>
+              ⚡ Auto-Scan Mode (Continuous)
+            </span>
+          </label>
+
+          {/* Sound toggle + Test */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', color: 'var(--gray-light)' }}>
+              <input
+                type="checkbox"
+                checked={soundEnabled}
+                onChange={e => {
+                  setSoundEnabled(e.target.checked)
+                  if (e.target.checked) getAudioCtx()
+                }}
+                style={{ accentColor: '#4ade80', width: '15px', height: '15px' }}
+              />
+              🔊 Sound Alerts
+            </label>
+            <button
+              type="button"
+              onClick={() => { getAudioCtx(); playScanSound(true); setTimeout(() => playScanSound(false), 380) }}
+              title="Test Valid (Green) & Alert (Red) sounds"
+              style={{
+                background: 'transparent', border: '1px solid rgba(255,255,255,0.12)',
+                color: 'var(--gray-mid)', fontSize: '11px', padding: '4px 8px', borderRadius: '6px', cursor: 'pointer',
+              }}
+            >
+              Test
+            </button>
+          </div>
+
+          {/* Cooldown selector */}
+          {autoScan && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <span style={{ color: 'var(--gray-mid)', fontSize: '11px' }}>Cooldown:</span>
+              <select
+                className="input"
+                value={cooldownMs}
+                onChange={e => setCooldownMs(Number(e.target.value))}
+                style={{ width: 'auto', padding: '4px 8px', fontSize: '11px' }}
+              >
+                <option value={2000}>2.0s</option>
+                <option value={3500}>3.5s</option>
+                <option value={5000}>5.0s</option>
+              </select>
+            </div>
+          )}
+
+          {/* Mirror webcam toggle */}
+          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', color: 'var(--gray-light)' }}>
+            <input
+              type="checkbox"
+              checked={mirrorVideo}
+              onChange={e => setMirrorVideo(e.target.checked)}
+              style={{ accentColor: 'var(--gold)', width: '15px', height: '15px' }}
+            />
+            🪞 Mirror
+          </label>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {/* Camera Selector */}
+          {cameras.length > 1 && (
+            <select
+              className="input"
+              value={selectedCamId}
+              onChange={e => {
+                const id = e.target.value
+                setSelectedCamId(id)
+                if (mode === 'scanning') {
+                  stopCamera()
+                  setTimeout(() => startCamera(id), 150)
+                }
+              }}
+              style={{ width: 'auto', maxWidth: '180px', padding: '5px 8px', fontSize: '11px' }}
+            >
+              <option value="">Default Camera</option>
+              {cameras.map((cam, idx) => (
+                <option key={cam.deviceId} value={cam.deviceId}>
+                  {cam.label || `Camera ${idx + 1}`}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {/* Fullscreen Kiosk */}
+          <button
+            type="button"
+            onClick={() => {
+              if (!document.fullscreenElement) kioskRef.current?.requestFullscreen?.()
+              else document.exitFullscreen?.()
+            }}
+            style={{
+              background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.1)',
+              color: 'var(--gray-light)', fontSize: '11px', fontWeight: '600',
+              padding: '6px 10px', borderRadius: '8px', cursor: 'pointer',
+            }}
+          >
+            ⛶ Fullscreen
+          </button>
+        </div>
+      </div>
+
+      {/* ── Main 2-column grid: Scanner (left) + Live Side Feed (right) ── */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(340px, 1.35fr) minmax(290px, 1fr)', gap: '20px', alignItems: 'start' }}>
+
       {/* ── Scanner card ── */}
       <div style={{
         background: 'var(--black-2)',
-        border: '1px solid rgba(255,255,255,0.06)',
-        borderRadius: '16px', overflow: 'hidden',
+        border: flashBanner
+          ? `2px solid ${flashBanner.valid ? '#4ade80' : '#f87171'}`
+          : '1px solid rgba(255,255,255,0.06)',
+        borderRadius: '16px', overflow: 'hidden', transition: 'border-color 0.2s',
       }}>
 
         {/* Camera viewport */}
         <div style={{
           position: 'relative', background: '#000',
-          aspectRatio: '16/9', maxHeight: '340px',
+          aspectRatio: '16/9', maxHeight: '380px',
           display: 'flex', alignItems: 'center', justifyContent: 'center',
         }}>
           <video
@@ -509,13 +766,14 @@ export default function ScanTicket() {
             style={{
               width: '100%', height: '100%', objectFit: 'cover',
               display: mode === 'scanning' ? 'block' : 'none',
+              transform: mirrorVideo ? 'scaleX(-1)' : 'none',
             }}
             playsInline muted
           />
           <canvas ref={canvasRef} style={{ display: 'none' }} />
 
           {mode === 'idle' && (
-            <button onClick={startCamera} className="btn-gold" style={{ padding: '14px 32px', fontSize: '15px' }}>
+            <button onClick={() => startCamera()} className="btn-gold" style={{ padding: '14px 32px', fontSize: '15px' }}>
               📷 Start Camera
             </button>
           )}
@@ -530,11 +788,32 @@ export default function ScanTicket() {
               }}>
                 <div style={{
                   width: '200px', height: '200px',
-                  border: '2px solid rgba(245,158,11,0.7)',
+                  border: `2px solid ${flashBanner ? (flashBanner.valid ? '#4ade80' : '#f87171') : 'rgba(245,158,11,0.7)'}`,
                   borderRadius: '12px',
                   boxShadow: '0 0 0 9999px rgba(0,0,0,0.4)',
                 }} />
               </div>
+
+              {/* Auto-Scan Flash Banner */}
+              {flashBanner && (
+                <div style={{
+                  position: 'absolute', bottom: '14px', left: '14px', right: '14px',
+                  background: flashBanner.valid ? 'rgba(22,163,74,0.92)' : 'rgba(220,38,38,0.94)',
+                  borderRadius: '12px', padding: '12px 16px',
+                  display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+                  boxShadow: '0 8px 25px rgba(0,0,0,0.5)',
+                }}>
+                  <div>
+                    <p style={{ color: '#fff', fontFamily: 'var(--font-display)', fontSize: '20px', letterSpacing: '2px', lineHeight: 1 }}>
+                      {flashBanner.valid ? '✅' : '❌'} {flashBanner.title} {flashBanner.name ? `— ${flashBanner.name}` : ''}
+                    </p>
+                    <p style={{ color: 'rgba(255,255,255,0.9)', fontSize: '12px', marginTop: '3px' }}>
+                      {flashBanner.detail || flashBanner.message}
+                    </p>
+                  </div>
+                </div>
+              )}
+
               <button
                 onClick={stopCamera}
                 style={{
@@ -614,6 +893,142 @@ export default function ScanTicket() {
           )}
         </div>
       </div>
+
+      {/* ── RIGHT: Live Scan Feed (Click any item for full details) ── */}
+      <div style={{
+        background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.06)',
+        borderRadius: '16px', padding: '20px', maxHeight: '540px', display: 'flex', flexDirection: 'column',
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+          <div>
+            <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '18px', letterSpacing: '1.5px', color: 'var(--white)' }}>
+              LIVE SCAN FEED ({liveScans.length})
+            </h2>
+            <p style={{ color: 'var(--gray-mid)', fontSize: '11px' }}>
+              Click any entry to inspect full details
+            </p>
+          </div>
+          {liveScans.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setLiveScans([])}
+              style={{ background: 'transparent', border: 'none', color: 'var(--gray-mid)', fontSize: '11px', cursor: 'pointer' }}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+
+        {liveScans.length === 0 ? (
+          <div style={{ padding: '40px 16px', textAlign: 'center', color: 'var(--gray-dark)', fontSize: '13px' }}>
+            No scans yet. Start camera or enter a code to see live entries here.
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', overflowY: 'auto', paddingRight: '4px' }}>
+            {liveScans.map(item => (
+              <button
+                type="button"
+                key={item.id}
+                onClick={() => setSelectedScan(item)}
+                style={{
+                  width: '100%', textAlign: 'left', cursor: 'pointer',
+                  background: item.valid ? 'rgba(34,197,94,0.08)' : 'rgba(239,68,68,0.09)',
+                  border: `1px solid ${item.valid ? 'rgba(34,197,94,0.28)' : 'rgba(239,68,68,0.32)'}`,
+                  borderRadius: '10px', padding: '10px 12px',
+                  display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <span style={{ fontSize: '13px' }}>{item.valid ? '🟢' : '🔴'}</span>
+                    <span style={{ color: 'var(--white)', fontSize: '13px', fontWeight: '600', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {item.buyerName !== '—' ? item.buyerName : item.seat}
+                    </span>
+                  </div>
+                  <p style={{ color: 'var(--gray-mid)', fontSize: '11px', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {item.seat} · {item.category}
+                  </p>
+                </div>
+                <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                  <span style={{
+                    display: 'inline-block', fontSize: '10px', fontWeight: '700',
+                    color: item.valid ? '#4ade80' : '#f87171',
+                  }}>
+                    {item.valid ? 'VALID' : 'INVALID'}
+                  </span>
+                  <p style={{ color: 'var(--gray-dark)', fontSize: '10px', marginTop: '2px' }}>{item.scannedAt}</p>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      </div>
+
+      {/* ── Scan Detail Modal (opened when clicking a side list entry) ── */}
+      {selectedScan && (
+        <div
+          onClick={() => setSelectedScan(null)}
+          style={{
+            position: 'fixed', inset: 0, zIndex: 10000,
+            background: 'rgba(0,0,0,0.75)', backdropFilter: 'blur(4px)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px',
+          }}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            style={{
+              background: 'var(--black-2)',
+              border: `1px solid ${selectedScan.valid ? 'rgba(34,197,94,0.4)' : 'rgba(239,68,68,0.4)'}`,
+              borderRadius: '16px', width: '100%', maxWidth: '420px', padding: '26px',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+              <span style={{
+                fontFamily: 'var(--font-display)', fontSize: '22px', letterSpacing: '2px',
+                color: selectedScan.valid ? '#4ade80' : '#f87171',
+              }}>
+                {selectedScan.valid ? '✅ ADMITTED' : '❌ REJECTED'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedScan(null)}
+                style={{ background: 'transparent', border: 'none', color: 'var(--gray-mid)', fontSize: '18px', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '16px' }}>
+              {[
+                { label: 'Holder Name', value: selectedScan.buyerName },
+                { label: 'Seat / Pass ID', value: selectedScan.seat },
+                { label: 'Category / Info', value: selectedScan.category },
+                { label: 'Type', value: selectedScan.ticketType },
+                { label: 'Event', value: selectedScan.event },
+                { label: 'Scanned At', value: selectedScan.scannedAt },
+              ].map(f => (
+                <div key={f.label}>
+                  <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', textTransform: 'uppercase' }}>{f.label}</p>
+                  <p style={{ color: 'var(--white)', fontSize: '13px', fontWeight: '500', marginTop: '2px' }}>{f.value || '—'}</p>
+                </div>
+              ))}
+            </div>
+
+            <div style={{
+              background: 'var(--black-3)', borderRadius: '8px', padding: '10px 12px',
+              color: selectedScan.valid ? '#4ade80' : '#fca5a5', fontSize: '12px', marginBottom: '16px',
+            }}>
+              {selectedScan.reason}
+            </div>
+
+            <button type="button" onClick={() => setSelectedScan(null)} className="btn-gold" style={{ width: '100%', padding: '10px' }}>
+              Close
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ── Session log (shown while session is active) ── */}
       {session && <SessionLog session={session} />}

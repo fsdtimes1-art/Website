@@ -1,5 +1,5 @@
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
-import { useState }                              from 'react'
+import { Routes, Route, Navigate, useNavigate } from 'react-router-dom'
+import { useEffect, useState }                    from 'react'
 import { getStoredKey, getStoredRole, getStoredLoginAt, clearStoredKey } from './lib/api'
 import Sidebar        from './components/Sidebar'
 import Login          from './pages/Login'
@@ -13,7 +13,7 @@ import PhysicalTickets from './pages/PhysicalTickets'
 import EventPasses    from './pages/EventPasses'
 import OnSpotBilling  from './pages/OnSpotBilling'
 
-const SCANNER_SESSION_MS = 30 * 60 * 1000 // 30 minutes
+const SCANNER_SESSION_MS = 60 * 60 * 1000 // 1 hour
 
 function SessionGuard() {
   const navigate = useNavigate()
@@ -118,7 +118,9 @@ function AdminShell({ children }) {
 
 export default function App() {
   return (
-    <Routes>
+    <>
+      <SessionGuard />
+      <Routes>
       <Route path="/login" element={<Login />} />
 
       <Route path="/" element={
@@ -143,7 +145,7 @@ export default function App() {
         <RequireAuth><RequireAdmin><AdminShell><EventPasses /></AdminShell></RequireAdmin></RequireAuth>
       } />
       <Route path="/on-spot-billing" element={
-        <RequireAuth><RequireAdmin><AdminShell><OnSpotBilling /></AdminShell></RequireAdmin></RequireAuth>
+        <RequireAuth><AdminShell><OnSpotBilling /></AdminShell></RequireAuth>
       } />
       <Route path="/portfolio" element={
         <RequireAuth><RequireAdmin><AdminShell><Portfolio /></AdminShell></RequireAdmin></RequireAuth>
@@ -172,6 +174,7 @@ export default function App() {
           </AdminShell>
         </RequireAuth>
       } />
-    </Routes>
+      </Routes>
+    </>
   )
 }

@@ -1,5 +1,8 @@
+import { useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { clearStoredKey, getStoredRole }  from '../lib/api'
+import { clearStoredKey, getStoredLoginAt, getStoredRole }  from '../lib/api'
+
+const SCANNER_SESSION_MS = 60 * 60 * 1000 // 1 hour
 
 const NAV = [
   { path: '/',                 icon: '📊', label: 'Dashboard'        },
@@ -32,8 +35,25 @@ export default function Sidebar({ isOpen, onClose }) {
   }
 
   const visibleNav = role === 'scanner'
-    ? NAV.filter(item => item.path === '/scan')
+    ? NAV.filter(item => item.path === '/scan' || item.path === '/on-spot-billing')
     : NAV
+
+  const [remainingSec, setRemainingSec] = useState(null)
+  useEffect(() => {
+    if (role !== 'scanner') return
+    function update() {
+      const loginAt = getStoredLoginAt()
+      if (!loginAt) return
+      const left = Math.max(0, Math.floor((SCANNER_SESSION_MS - (Date.now() - loginAt)) / 1000))
+      setRemainingSec(left)
+    }
+    update()
+    const id = setInterval(update, 1000)
+    return () => clearInterval(id)
+  }, [role])
+
+  const minsLeft = remainingSec !== null ? String(Math.floor(remainingSec / 60)).padStart(2, '0') : null
+  const secsLeft = remainingSec !== null ? String(remainingSec % 60).padStart(2, '0') : null
 
   return (
     <aside
@@ -174,6 +194,21 @@ export default function Sidebar({ isOpen, onClose }) {
         flexDirection: 'column',
         gap:           '6px',
       }}>
+        {role === 'scanner' && minsLeft !== null && (
+          <div style={{
+            padding: '8px 12px',
+            borderRadius: '8px',
+            background: remainingSec < 300 ? 'rgba(239,68,68,0.1)' : 'rgba(245,158,11,0.08)',
+            border: `1px solid ${remainingSec < 300 ? 'rgba(239,68,68,0.3)' : 'rgba(245,158,11,0.22)'}`,
+            color: remainingSec < 300 ? '#f87171' : 'var(--gold)',
+            fontSize: '11px',
+            fontWeight: '600',
+            textAlign: 'center',
+          }}>
+            ⏱️ Auto-logout in {minsLeft}:{secsLeft}
+          </div>
+        )}
+
         {/* Hide client site link for scanner */}
         {role !== 'scanner' && (
           <a

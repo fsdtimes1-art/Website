@@ -124,8 +124,10 @@ export default function EventPasses() {
 
     setGenerating(true)
     try {
+      const selectedEv = events.find(ev => ev.name === eventName)
       const fd = new FormData()
       fd.append('passes', JSON.stringify(listToGenerate))
+      if (selectedEv?.id) fd.append('eventId', selectedEv.id)
       fd.append('passW', String(passW))
       fd.append('passH', String(passH))
       fd.append('qrX', String(qrX))

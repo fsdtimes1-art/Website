@@ -58,6 +58,7 @@ export default function Purchases() {
   }
 
  const filtered = purchases.filter(p => {
+    if (p.added_by === 'onspot_physical' || p.status === 'event_pass') return false
     if (statusFilter === 'whatsapp'  && p.status !== 'whatsapp_pending') return false
     if (statusFilter === 'completed' && p.status !== 'completed')        return false
     // Date range filter

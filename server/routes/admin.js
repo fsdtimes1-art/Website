@@ -54,40 +54,69 @@ router.get('/me', (req, res) => {
 });
 
 // ============================================================
-// DASHBOARD — admin only
+// DASHBOARD — admin only (supports optional ?eventId=...)
 // ============================================================
 router.get('/dashboard', requireAdmin, async (req, res) => {
   try {
+    const { eventId } = req.query;
+
     const [eventsRes, purchasesRes, ticketsRes, physTicketRes] = await Promise.all([
       supabase.from('events').select('id, name, is_active, date'),
-      supabase.from('purchases').select('id, total_amount, status, event_id, created_at'),
+      supabase.from('purchases').select('id, total_amount, status, event_id, created_at, added_by, quantity'),
       supabase.from('tickets').select('id, event_id, scanned, voided'),
       supabase.from('physical_tickets').select('id, status, scanned, event_id'),
     ]);
 
-    const events    = eventsRes.data    || [];
-    const purchases = purchasesRes.data || [];
-    const tickets   = ticketsRes.data   || [];
-    const physTickets = physTicketRes.data || [];
+    const events         = eventsRes.data     || [];
+    const allPurchases   = purchasesRes.data  || [];
+    const allTickets     = ticketsRes.data    || [];
+    const allPhysTickets = physTicketRes.data || [];
+
+    const purchases   = eventId ? allPurchases.filter(p => p.event_id === eventId)   : allPurchases;
+    const tickets     = eventId ? allTickets.filter(t => t.event_id === eventId)     : allTickets;
+    const physTickets = eventId ? allPhysTickets.filter(t => t.event_id === eventId) : allPhysTickets;
 
     const totalRevenue = purchases
       .filter(p => p.status === 'completed')
       .reduce((sum, p) => sum + Number(p.total_amount), 0);
 
     // ── E-Ticket stats ──────────────────────────────────────
-    const totalETickets   = tickets.length;
-    const scannedETickets = tickets.filter(t => t.scanned).length;
-    const voidedETickets  = tickets.filter(t => t.voided).length;
-    const activeEvents    = events.filter(e => e.is_active).length;
+    const totalETickets     = tickets.length;
+    const scannedETickets   = tickets.filter(t => t.scanned).length;
+    const voidedETickets    = tickets.filter(t => t.voided).length;
+    const remainingETickets = Math.max(0, totalETickets - scannedETickets - voidedETickets);
+    const activeEvents      = events.filter(e => e.is_active).length;
 
     // ── Physical ticket stats ───────────────────────────────
-    const totalPhysical   = physTickets.length;
-    const activePhysical  = physTickets.filter(t => t.status === 'active').length;
-    const scannedPhysical = physTickets.filter(t => t.scanned).length;
-    const voidPhysical    = physTickets.filter(t => t.status === 'void').length;
+    const totalPhysical     = physTickets.length;
+    const activePhysical    = physTickets.filter(t => t.status === 'active').length;
+    const scannedPhysical   = physTickets.filter(t => t.scanned).length;
+    const voidPhysical      = physTickets.filter(t => t.status === 'void').length;
+    const remainingPhysical = Math.max(0, activePhysical - scannedPhysical);
+
+    // ── Event Pass stats (Vendor, Management, Media, Crew) ──
+    const passRows = purchases.filter(p => p.status === 'event_pass');
+    const passesByType = {};
+    let totalPasses = 0;
+    passRows.forEach(p => {
+      const type = p.added_by || 'Event Pass';
+      const qty  = Number(p.quantity || 1);
+      passesByType[type] = (passesByType[type] || 0) + qty;
+      totalPasses += qty;
+    });
+
+    // ── On-Spot Billing stats ───────────────────────────────
+    const onspotPhysicalRows = purchases.filter(p => p.added_by === 'onspot_physical');
+    const onspotEticketRows  = purchases.filter(p => p.added_by === 'onspot_eticket');
+    const onSpot = {
+      physicalCount:       onspotPhysicalRows.length,
+      physicalTicketsSold: onspotPhysicalRows.reduce((s, p) => s + Number(p.quantity || 1), 0),
+      eticketCount:        onspotEticketRows.length,
+      revenue:             [...onspotPhysicalRows, ...onspotEticketRows].reduce((s, p) => s + Number(p.total_amount || 0), 0),
+    };
 
     const revenueByEvent = {};
-    purchases
+    allPurchases
       .filter(p => p.status === 'completed')
       .forEach(p => {
         revenueByEvent[p.event_id] = (revenueByEvent[p.event_id] || 0) + Number(p.total_amount);
@@ -96,26 +125,36 @@ router.get('/dashboard', requireAdmin, async (req, res) => {
     const eventStats = events.map(e => ({
       ...e,
       revenue:      revenueByEvent[e.id] || 0,
-      tickets_sold: tickets.filter(t => t.event_id === e.id).length
+      tickets_sold: allTickets.filter(t => t.event_id === e.id).length,
     }));
 
     res.json({
       totalRevenue,
       // E-Ticket section
-      totalTickets:   totalETickets,
-      scannedTickets: scannedETickets,
-      voidedTickets:  voidedETickets,
+      totalTickets:     totalETickets,
+      scannedTickets:   scannedETickets,
+      voidedTickets:    voidedETickets,
+      remainingTickets: remainingETickets,
       // Physical ticket section
       physicalTickets: {
-        total:   totalPhysical,
-        active:  activePhysical,
-        scanned: scannedPhysical,
-        voided:  voidPhysical,
-        inactive: totalPhysical - activePhysical - voidPhysical,
+        total:     totalPhysical,
+        active:    activePhysical,
+        scanned:   scannedPhysical,
+        voided:    voidPhysical,
+        inactive:  totalPhysical - activePhysical - voidPhysical,
+        remaining: remainingPhysical,
       },
+      // Event Passes
+      eventPasses: {
+        total:  totalPasses,
+        byType: passesByType,
+      },
+      // On-Spot Billing
+      onSpot,
       // Events
       activeEvents,
-      totalEvents:  events.length,
+      totalEvents: events.length,
+      eventsList:  events,
       eventStats,
     });
   } catch (err) {
@@ -124,9 +163,9 @@ router.get('/dashboard', requireAdmin, async (req, res) => {
 });
 
 // ============================================================
-// EVENTS — admin only
+// EVENTS — accessible to admin and scanner (for Scan & On-Spot Billing)
 // ============================================================
-router.get('/events', requireAdmin, async (req, res) => {
+router.get('/events', async (req, res) => {
   try {
     const [eventsRes, purchasesRes] = await Promise.all([
       supabase
@@ -377,6 +416,8 @@ router.get('/purchases', requireAdmin, async (req, res) => {
         events (name, date, venue),
         tickets (id, seat_number, scanned, seat_categories(name, price))
       `)
+      .neq('status', 'event_pass')
+      .or('added_by.is.null,added_by.neq.onspot_physical')
       .order('created_at', { ascending: false });
 
     if (eventId) query = query.eq('event_id', eventId);
@@ -818,6 +859,24 @@ router.post('/event-passes/pdf', requireAdmin, uploadPassTemplate.single('templa
 
     const templateBuffer = req.file ? req.file.buffer : null;
     const downloadMode   = req.body.downloadMode || 'combined';
+    const eventId        = req.body.eventId || null;
+
+    // Record generated passes in purchases table (status: 'event_pass') for Dashboard tracking
+    if (eventId) {
+      const passRecords = passes.map(p => ({
+        buyer_name:     p.holderName || 'Pass Holder',
+        buyer_email:    p.passId || 'pass@faisalabadtimes.co',
+        buyer_phone:    p.phone || '',
+        event_id:       eventId,
+        quantity:       1,
+        total_amount:   0,
+        status:         'event_pass',
+        added_by:       p.passType || 'Event Pass',
+        lemon_order_id: p.organization || '',
+      }));
+      const { error: passSaveErr } = await supabase.from('purchases').insert(passRecords);
+      if (passSaveErr) console.warn('Pass tracking insert warning:', passSaveErr.message);
+    }
 
     if (downloadMode === 'separate' && passes.length > 1) {
       const zipBuffer = await generateEventPassZip(passes, templateBuffer, layout);
@@ -840,8 +899,8 @@ router.post('/event-passes/pdf', requireAdmin, uploadPassTemplate.single('templa
 // ON-SPOT EVENT DAY BILLING — Physical or E-Ticket + Invoice
 // ============================================================
 
-// GET /admin/on-spot-billing — list all saved on-spot invoices
-router.get('/on-spot-billing', requireAdmin, async (req, res) => {
+// GET /admin/on-spot-billing — list all saved on-spot invoices (admin + scanner)
+router.get('/on-spot-billing', async (req, res) => {
   try {
     const { eventId } = req.query;
     let query = supabase
@@ -865,8 +924,8 @@ router.get('/on-spot-billing', requireAdmin, async (req, res) => {
   }
 });
 
-// POST /admin/on-spot-billing — create on-spot sale, save invoice, optionally mint & email e-ticket + invoice
-router.post('/on-spot-billing', requireAdmin, async (req, res) => {
+// POST /admin/on-spot-billing — create on-spot sale, save invoice, optionally mint & email e-ticket + invoice (admin + scanner)
+router.post('/on-spot-billing', async (req, res) => {
   try {
     const {
       eventId,
@@ -1028,8 +1087,8 @@ router.post('/on-spot-billing', requireAdmin, async (req, res) => {
   }
 });
 
-// GET /admin/on-spot-billing/:id/invoice-pdf — download invoice PDF for a saved on-spot sale
-router.get('/on-spot-billing/:id/invoice-pdf', requireAdmin, async (req, res) => {
+// GET /admin/on-spot-billing/:id/invoice-pdf — download invoice PDF for a saved on-spot sale (admin + scanner)
+router.get('/on-spot-billing/:id/invoice-pdf', async (req, res) => {
   try {
     const { data: purchase, error } = await supabase
       .from('purchases')
@@ -1092,6 +1151,62 @@ router.get('/on-spot-billing/:id/invoice-pdf', requireAdmin, async (req, res) =>
     res.send(pdfBuffer);
   } catch (err) {
     console.error('Invoice PDF download error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// DELETE /admin/on-spot-billing/:id — delete an on-spot invoice (admin + scanner)
+router.delete('/on-spot-billing/:id', async (req, res) => {
+  try {
+    const { data: purchase, error: fetchErr } = await supabase
+      .from('purchases')
+      .select('*, tickets(id, scanned, seat_category_id)')
+      .eq('id', req.params.id)
+      .in('added_by', ['onspot_physical', 'onspot_eticket'])
+      .single();
+
+    if (fetchErr || !purchase) {
+      return res.status(404).json({ error: 'On-spot invoice not found' });
+    }
+
+    const tickets = purchase.tickets || [];
+    if (tickets.some(t => t.scanned)) {
+      return res.status(400).json({ error: 'Cannot delete invoice: one or more tickets were already scanned at the gate' });
+    }
+
+    // If E-Tickets were minted, delete them and restore sold_seats
+    if (tickets.length > 0) {
+      const catId = tickets[0].seat_category_id || purchase.category_id;
+      const { error: delTicketsErr } = await supabase
+        .from('tickets')
+        .delete()
+        .eq('purchase_id', purchase.id);
+      if (delTicketsErr) throw delTicketsErr;
+
+      if (catId) {
+        const { data: cat } = await supabase
+          .from('seat_categories')
+          .select('sold_seats')
+          .eq('id', catId)
+          .single();
+        if (cat) {
+          await supabase
+            .from('seat_categories')
+            .update({ sold_seats: Math.max(0, Number(cat.sold_seats || 0) - tickets.length) })
+            .eq('id', catId);
+        }
+      }
+    }
+
+    const { error: delErr } = await supabase
+      .from('purchases')
+      .delete()
+      .eq('id', purchase.id);
+
+    if (delErr) throw delErr;
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Delete on-spot invoice error:', err);
     res.status(500).json({ error: err.message });
   }
 });

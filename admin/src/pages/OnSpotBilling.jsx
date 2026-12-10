@@ -3,6 +3,7 @@ import {
   getAdminEvents,
   getOnSpotBillings,
   createOnSpotBilling,
+  deleteOnSpotBilling,
   downloadOnSpotInvoicePdf,
 } from '../lib/api'
 
@@ -31,6 +32,7 @@ export default function OnSpotBilling() {
   const [error,         setError]         = useState(null)
   const [successMsg,    setSuccessMsg]    = useState(null)
   const [downloadingId, setDownloadingId] = useState(null)
+  const [deletingId,    setDeletingId]    = useState(null)
 
   useEffect(() => {
     getAdminEvents()
@@ -148,6 +150,19 @@ export default function OnSpotBilling() {
       alert(`Failed to download invoice: ${err.message}`)
     } finally {
       setDownloadingId(null)
+    }
+  }
+
+  async function handleDeleteInvoice(purchase, invNum) {
+    if (!window.confirm(`Delete invoice ${invNum} for ${purchase.buyer_name}? This cannot be undone.`)) return
+    setDeletingId(purchase.id)
+    try {
+      await deleteOnSpotBilling(purchase.id)
+      await fetchInvoices()
+    } catch (err) {
+      alert(`Failed to delete invoice: ${err.message}`)
+    } finally {
+      setDeletingId(null)
     }
   }
 
@@ -489,19 +504,33 @@ export default function OnSpotBilling() {
                             PKR {Number(inv.total_amount || 0).toLocaleString()}
                           </p>
                         </td>
-                        <td style={{ textAlign: 'right' }}>
-                          <button
-                            type="button"
-                            onClick={() => handleDownloadInvoice(inv)}
-                            disabled={downloadingId === inv.id}
-                            style={{
-                              background: 'transparent', border: '1px solid rgba(255,255,255,0.15)',
-                              color: 'var(--gray-light)', fontSize: '11px', fontWeight: '600',
-                              padding: '5px 10px', borderRadius: '6px', cursor: 'pointer',
-                            }}
-                          >
-                            {downloadingId === inv.id ? '⏳…' : '📥 Invoice PDF'}
-                          </button>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: '6px' }}>
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadInvoice(inv)}
+                              disabled={downloadingId === inv.id}
+                              style={{
+                                background: 'transparent', border: '1px solid rgba(255,255,255,0.15)',
+                                color: 'var(--gray-light)', fontSize: '11px', fontWeight: '600',
+                                padding: '5px 10px', borderRadius: '6px', cursor: 'pointer',
+                              }}
+                            >
+                              {downloadingId === inv.id ? '⏳…' : '📥 Invoice PDF'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteInvoice(inv, invNum)}
+                              disabled={deletingId === inv.id}
+                              style={{
+                                background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)',
+                                color: '#f87171', fontSize: '11px', fontWeight: '600',
+                                padding: '5px 9px', borderRadius: '6px', cursor: deletingId === inv.id ? 'not-allowed' : 'pointer',
+                              }}
+                            >
+                              {deletingId === inv.id ? '…' : 'Delete'}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     )
