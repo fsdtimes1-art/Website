@@ -1,6 +1,6 @@
 // admin/src/pages/Purchases.jsx
 import { useEffect, useState } from 'react'
-import { getPurchases, getAdminEvents, createManualSale, verifyWhatsappPurchase, deletePendingPurchase, exportPurchasesCSV, voidETicket, resendTicketEmail } from '../lib/api'
+import { getPurchases, getAdminEvents, createManualSale, verifyWhatsappPurchase, deletePendingPurchase, exportPurchasesCSV, voidETicket, resendTicketEmail, downloadSeparatePurchasePdfs } from '../lib/api'
 
 export default function Purchases() {
   const [purchases, setPurchases] = useState([])
@@ -17,6 +17,7 @@ export default function Purchases() {
   const [voidingTicketId, setVoidingTicketId] = useState(null)
   const [resendingId,  setResendingId]  = useState(null)
   const [resendOk,     setResendOk]     = useState(null) // purchaseId that was just resent
+  const [downloadingZipId, setDownloadingZipId] = useState(null)
   const [dateFrom,     setDateFrom]     = useState('')
   const [dateTo,       setDateTo]       = useState('')
 
@@ -27,6 +28,7 @@ export default function Purchases() {
   const [form, setForm] = useState({
     eventId: '', categoryId: '', quantity: 1,
     buyerName: '', buyerEmail: '', buyerPhone: '',
+    sendEmail: true, downloadSeparatePdfs: false,
   })
 
   const selectedEvent      = events.find(ev => ev.id === form.eventId)
@@ -100,15 +102,50 @@ export default function Purchases() {
     (s, p) => s + (p.tickets?.length || 0), 0
   )
 
+  async function handleDownloadSeparatePdfs(id, label) {
+    setDownloadingZipId(id)
+    try {
+      const { blobUrl, filename } = await downloadSeparatePurchasePdfs(id, label)
+      const a = document.createElement('a')
+      a.href = blobUrl
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000)
+    } catch (err) {
+      alert(`Failed to download separate PDFs: ${err.message}`)
+    } finally {
+      setDownloadingZipId(null)
+    }
+  }
+
   async function handleManualSale(e) {
     e.preventDefault()
     setModalError(null)
     setSubmitting(true)
     try {
-      await createManualSale({ ...form, quantity: Number(form.quantity) })
+      const wantSeparateZip = form.downloadSeparatePdfs
+      const buyerLabel = form.buyerName
+      const created = await createManualSale({
+        eventId:    form.eventId,
+        categoryId: form.categoryId,
+        quantity:   Number(form.quantity),
+        buyerName:  form.buyerName,
+        buyerEmail: form.buyerEmail,
+        buyerPhone: form.buyerPhone,
+        sendEmail:  form.sendEmail,
+      })
       setShowModal(false)
-      setForm({ eventId: '', categoryId: '', quantity: 1, buyerName: '', buyerEmail: '', buyerPhone: '' })
-      fetchPurchases()
+      setForm({
+        eventId: '', categoryId: '', quantity: 1,
+        buyerName: '', buyerEmail: '', buyerPhone: '',
+        sendEmail: true, downloadSeparatePdfs: false,
+      })
+      await fetchPurchases()
+      if (wantSeparateZip && created?.id) {
+        await handleDownloadSeparatePdfs(created.id, buyerLabel)
+      }
     } catch (err) {
       setModalError(err.message)
     } finally {
@@ -431,6 +468,8 @@ export default function Purchases() {
                     onResend={() => handleResend(p.id)}
                     resending={resendingId === p.id}
                     resendOk={resendOk === p.id}
+                    onDownloadSeparatePdfs={() => handleDownloadSeparatePdfs(p.id, p.buyer_name)}
+                    downloadingZip={downloadingZipId === p.id}
                     onVoidTicket={async (ticketId, seatNumber) => {
                       if (!window.confirm(`Void ticket ${seatNumber}? The holder will not be able to enter. This cannot be undone.`)) return
                       setVoidingTicketId(ticketId)
@@ -584,10 +623,10 @@ export default function Purchases() {
 
               {/* Quantity */}
               <div>
-                <label style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1px', textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>Quantity *</label>
+                <label style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1px', textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>Quantity * (up to 1000)</label>
                 <input
                   className="input"
-                  type="number" min="1" max="20"
+                  type="number" min="1" max="1000"
                   value={form.quantity}
                   onChange={e => setForm(f => ({ ...f, quantity: e.target.value }))}
                   required
@@ -613,16 +652,54 @@ export default function Purchases() {
 
               {/* Buyer email */}
               <div>
-                <label style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1px', textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>Email *</label>
+                <label style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1px', textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>
+                  Email {form.sendEmail ? '*' : '(optional)'}
+                </label>
                 <input
                   className="input"
                   type="email"
                   placeholder="e.g. ahmed@email.com"
                   value={form.buyerEmail}
                   onChange={e => setForm(f => ({ ...f, buyerEmail: e.target.value }))}
-                  required
+                  required={form.sendEmail}
                   style={{ width: '100%' }}
                 />
+              </div>
+
+              {/* Delivery & Separate PDF options */}
+              <div style={{
+                background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.08)',
+                borderRadius: '10px', padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '10px',
+              }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', fontSize: '13px', color: 'var(--white)' }}>
+                  <input
+                    type="checkbox"
+                    checked={form.downloadSeparatePdfs}
+                    onChange={e => setForm(f => ({ ...f, downloadSeparatePdfs: e.target.checked }))}
+                    style={{ accentColor: 'var(--gold)', width: '16px', height: '16px', cursor: 'pointer' }}
+                  />
+                  <span>
+                    <strong style={{ color: 'var(--gold)' }}>Download Separate PDFs (.zip)</strong>
+                    <span style={{ display: 'block', color: 'var(--gray-mid)', fontSize: '11px' }}>
+                      Generates 1 individual PDF file per ticket inside a ZIP (great for 500 PR/own tickets)
+                    </span>
+                  </span>
+                </label>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', fontSize: '13px', color: 'var(--white)' }}>
+                  <input
+                    type="checkbox"
+                    checked={form.sendEmail}
+                    onChange={e => setForm(f => ({ ...f, sendEmail: e.target.checked }))}
+                    style={{ accentColor: 'var(--gold)', width: '16px', height: '16px', cursor: 'pointer' }}
+                  />
+                  <span>
+                    Send confirmation email with combined PDF
+                    <span style={{ display: 'block', color: 'var(--gray-mid)', fontSize: '11px' }}>
+                      Uncheck if you only want to download separate PDFs without emailing
+                    </span>
+                  </span>
+                </label>
               </div>
 
               {/* Buyer phone */}
@@ -697,7 +774,7 @@ function getDisplayAmount(p) {
   return Number(p.total_amount)
 }
 
-function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify, verifying, onDelete, deleting, onResend, resending, resendOk, onVoidTicket, voidingTicketId }) {
+function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify, verifying, onDelete, deleting, onResend, resending, resendOk, onDownloadSeparatePdfs, downloadingZip, onVoidTicket, voidingTicketId }) {
     const tickets = p.tickets || []
   const scanned = tickets.filter(t => t.scanned).length
   const voided  = tickets.filter(t => t.voided).length
@@ -835,6 +912,26 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
               }}
             >
               {resending ? '📧 Sending…' : resendOk ? '✓ Sent!' : '📧 Resend Tickets'}
+            </button>
+          )}
+
+          {p.status === 'completed' && tickets.length > 0 && (
+            <button
+              onClick={e => { e.stopPropagation(); onDownloadSeparatePdfs() }}
+              disabled={downloadingZip}
+              title="Download each ticket as a separate PDF inside a ZIP file"
+              style={{
+                display: 'block', marginTop: '5px',
+                background: 'rgba(245,158,11,0.1)',
+                border: '1px solid rgba(245,158,11,0.35)',
+                color: 'var(--gold)',
+                fontSize: '10px', fontWeight: '600',
+                padding: '4px 10px', borderRadius: '14px',
+                cursor: downloadingZip ? 'not-allowed' : 'pointer',
+                transition: 'all 0.2s',
+              }}
+            >
+              {downloadingZip ? '⏳ Zipping PDFs…' : '📥 Separate PDFs (ZIP)'}
             </button>
           )}
 

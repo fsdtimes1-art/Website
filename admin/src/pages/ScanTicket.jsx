@@ -341,7 +341,32 @@ export default function ScanTicket() {
     setVerifying(true)
     setError(null)
     try {
-      const data = await verifyTicket(qrCode.trim())
+      const raw = qrCode.trim()
+      let data = null
+      if (raw.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(raw)
+          if (parsed && parsed.t === 'FT_PASS') {
+            data = {
+              valid:      true,
+              ticketType: 'event_pass',
+              message:    `${parsed.cat || 'Event Pass'} verified${parsed.org ? ` — ${parsed.org}` : ''}`,
+              ticket: {
+                buyerName: parsed.name || 'Pass Holder',
+                seat:      parsed.id || 'PASS',
+                category:  `${parsed.cat || 'Pass'}${parsed.org ? ` (${parsed.org})` : ''}${parsed.role ? ` · ${parsed.role}` : ''}`,
+                event:     parsed.event || 'Faisalabad Times Event',
+              },
+            }
+          }
+        } catch {
+          // Not JSON — fall through to normal ticket verification
+        }
+      }
+
+      if (!data) {
+        data = await verifyTicket(raw)
+      }
       setResult(data)
       setMode('result')
 

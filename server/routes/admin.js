@@ -1,7 +1,17 @@
 const express  = require('express');
 const router   = express.Router();
+const multer   = require('multer');
+const { v4: uuidv4 } = require('uuid');
 const supabase = require('../lib/supabase');
 const { generateTicketsAndSendEmails } = require('../services/ticketService');
+const { generateSeparateTicketPDFsZip, generateTicketPDF, generateInvoicePDF } = require('../services/pdfService');
+const { generateEventPassPDF, generateEventPassZip } = require('../services/passService');
+const { sendOnSpotInvoiceEmail } = require('../services/emailService');
+
+const uploadPassTemplate = multer({
+  storage: multer.memoryStorage(),
+  limits:  { fileSize: 10 * 1024 * 1024 },
+});
 
 // ============================================================
 // AUTH MIDDLEWARE
@@ -382,11 +392,23 @@ router.get('/purchases', requireAdmin, async (req, res) => {
 // POST /admin/purchases/manual — comp/manual ticket, no payment
 router.post('/purchases/manual', requireAdmin, async (req, res) => {
   try {
-    const { eventId, categoryId, quantity, buyerName, buyerEmail, buyerPhone } = req.body;
+    const {
+      eventId,
+      categoryId,
+      quantity,
+      buyerName,
+      buyerEmail,
+      buyerPhone,
+      sendEmail = true,
+    } = req.body;
 
-    if (!eventId || !categoryId || !quantity || !buyerName || !buyerEmail) {
+    const shouldEmail = sendEmail !== false;
+
+    if (!eventId || !categoryId || !quantity || !buyerName || (shouldEmail && !buyerEmail)) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
+
+    const effectiveEmail = (buyerEmail || '').trim() || 'pr@faisalabadtimes.co';
 
     const { data: category, error: catError } = await supabase
       .from('seat_categories')
@@ -408,7 +430,7 @@ router.post('/purchases/manual', requireAdmin, async (req, res) => {
       .from('purchases')
       .insert({
         buyer_name:   buyerName,
-        buyer_email:  buyerEmail,
+        buyer_email:  effectiveEmail,
         buyer_phone:  buyerPhone || '',
         event_id:     eventId,
         total_amount: 0,
@@ -428,21 +450,60 @@ router.post('/purchases/manual', requireAdmin, async (req, res) => {
 
     if (seatError) throw seatError;
 
-    // Generate tickets, PDF, and send confirmation email
+    // Generate tickets, optionally build PDF & send confirmation email
     const tickets = await generateTicketsAndSendEmails({
       purchaseId:  purchase.id,
       eventId,
       categoryId,
       quantity:    Number(quantity),
       buyerName,
-      buyerEmail,
+      buyerEmail:  effectiveEmail,
       buyerPhone:  buyerPhone || '',
       totalAmount: 0,
+      sendEmail:   shouldEmail,
     });
 
     res.status(201).json({ ...purchase, tickets });
   } catch (err) {
     console.error('Manual sale error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /admin/purchases/:id/separate-pdfs — download ZIP of individual 1-ticket PDFs
+router.get('/purchases/:id/separate-pdfs', requireAdmin, async (req, res) => {
+  try {
+    const { data: purchase, error: purchaseError } = await supabase
+      .from('purchases')
+      .select('*, events(*)')
+      .eq('id', req.params.id)
+      .single();
+
+    if (purchaseError || !purchase) {
+      return res.status(404).json({ error: 'Purchase not found' });
+    }
+
+    const { data: tickets, error: ticketsError } = await supabase
+      .from('tickets')
+      .select('*, seat_categories(*)')
+      .eq('purchase_id', purchase.id)
+      .order('seat_number', { ascending: true });
+
+    if (ticketsError) throw ticketsError;
+    if (!tickets || tickets.length === 0) {
+      return res.status(400).json({ error: 'No tickets found for this purchase' });
+    }
+
+    const event    = purchase.events;
+    const category = tickets[0].seat_categories || { name: 'General', price: 0 };
+    const zipBuffer = await generateSeparateTicketPDFsZip(tickets, event, category);
+
+    const ref = purchase.id.slice(-8);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="tickets-${ref}.zip"`);
+    res.send(zipBuffer);
+  } catch (err) {
+    console.error('Separate PDFs error:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -723,6 +784,316 @@ router.delete('/portfolio/:id', requireAdmin, async (req, res) => {
 
   if (error) return res.status(500).json({ error: error.message });
   res.json({ success: true });
+});
+
+// ============================================================
+// EVENT PASSES — custom pass design + QR with pass info
+// ============================================================
+
+// POST /admin/event-passes/pdf
+router.post('/event-passes/pdf', requireAdmin, uploadPassTemplate.single('template'), async (req, res) => {
+  try {
+    let passes = [];
+    try {
+      passes = JSON.parse(req.body.passes || '[]');
+    } catch {
+      return res.status(400).json({ error: 'Invalid passes JSON payload' });
+    }
+
+    if (!Array.isArray(passes) || passes.length === 0) {
+      return res.status(400).json({ error: 'At least one pass is required' });
+    }
+
+    const layout = {
+      passW:           Number(req.body.passW || 90),
+      passH:           Number(req.body.passH || 130),
+      qrX:             Number(req.body.qrX ?? 28),
+      qrY:             Number(req.body.qrY ?? 56),
+      qrSize:          Number(req.body.qrSize || 36),
+      showInfoOverlay: req.body.showInfoOverlay !== 'false',
+      infoX:           Number(req.body.infoX ?? 8),
+      infoY:           Number(req.body.infoY ?? 12),
+      textColor:       req.body.textColor || '#ffffff',
+    };
+
+    const templateBuffer = req.file ? req.file.buffer : null;
+    const downloadMode   = req.body.downloadMode || 'combined';
+
+    if (downloadMode === 'separate' && passes.length > 1) {
+      const zipBuffer = await generateEventPassZip(passes, templateBuffer, layout);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="event-passes-${Date.now()}.zip"`);
+      return res.send(zipBuffer);
+    }
+
+    const pdfBuffer = await generateEventPassPDF(passes, templateBuffer, layout);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="event-passes-${Date.now()}.pdf"`);
+    res.send(pdfBuffer);
+  } catch (err) {
+    console.error('Event pass PDF error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================
+// ON-SPOT EVENT DAY BILLING — Physical or E-Ticket + Invoice
+// ============================================================
+
+// GET /admin/on-spot-billing — list all saved on-spot invoices
+router.get('/on-spot-billing', requireAdmin, async (req, res) => {
+  try {
+    const { eventId } = req.query;
+    let query = supabase
+      .from('purchases')
+      .select(`
+        *,
+        events (name, date, venue),
+        tickets (id, seat_number, scanned, seat_categories(name, price))
+      `)
+      .in('added_by', ['onspot_physical', 'onspot_eticket'])
+      .order('created_at', { ascending: false });
+
+    if (eventId) query = query.eq('event_id', eventId);
+
+    const { data, error } = await query;
+    if (error) throw error;
+    res.json(data || []);
+  } catch (err) {
+    console.error('On-spot billing list error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /admin/on-spot-billing — create on-spot sale, save invoice, optionally mint & email e-ticket + invoice
+router.post('/on-spot-billing', requireAdmin, async (req, res) => {
+  try {
+    const {
+      eventId,
+      categoryId,
+      quantity = 1,
+      unitPrice,
+      discount = 0,
+      totalAmount,
+      paymentMethod = 'cash',
+      deliveryType = 'physical', // 'physical' | 'eticket'
+      buyerName,
+      buyerEmail = '',
+      buyerPhone = '',
+      sendEmail = true,
+    } = req.body;
+
+    if (!eventId || !categoryId || !quantity || !buyerName) {
+      return res.status(400).json({ error: 'Event, category, quantity, and customer name are required' });
+    }
+
+    if (deliveryType === 'eticket' && !buyerEmail.trim()) {
+      return res.status(400).json({ error: 'Customer email is required to send an E-Ticket' });
+    }
+
+    const { data: category, error: catError } = await supabase
+      .from('seat_categories')
+      .select('*, events(*)')
+      .eq('id', categoryId)
+      .single();
+
+    if (catError || !category) {
+      return res.status(404).json({ error: 'Category not found' });
+    }
+
+    const qty = Number(quantity);
+    if (deliveryType === 'eticket') {
+      const available = category.total_seats - category.sold_seats;
+      if (qty > available) {
+        return res.status(400).json({ error: `Only ${available} seat(s) available` });
+      }
+    }
+
+    const effectiveUnit  = unitPrice != null ? Number(unitPrice) : Number(category.price);
+    const effectiveDisc  = Number(discount || 0);
+    const computedTotal  = totalAmount != null ? Number(totalAmount) : Math.max(0, effectiveUnit * qty - effectiveDisc);
+    const invoiceNumber  = `INV-${Date.now().toString().slice(-6)}`;
+    const cleanEmail     = buyerEmail.trim();
+    const storedEmail    = cleanEmail || `walkin-${invoiceNumber.toLowerCase()}@faisalabadtimes.co`;
+    const addedByTag     = deliveryType === 'physical' ? 'onspot_physical' : 'onspot_eticket';
+
+    const { data: purchase, error: purchaseError } = await supabase
+      .from('purchases')
+      .insert({
+        buyer_name:     buyerName.trim(),
+        buyer_email:    storedEmail,
+        buyer_phone:    buyerPhone.trim(),
+        event_id:       eventId,
+        category_id:    categoryId,
+        quantity:       qty,
+        total_amount:   computedTotal,
+        status:         'completed',
+        added_by:       addedByTag,
+        lemon_order_id: `${invoiceNumber}|${paymentMethod.toUpperCase()}`,
+      })
+      .select()
+      .single();
+
+    if (purchaseError) throw purchaseError;
+
+    let issuedTickets = [];
+    let ticketPdfBuffer = null;
+
+    if (deliveryType === 'eticket') {
+      const { error: seatError } = await supabase
+        .from('seat_categories')
+        .update({ sold_seats: category.sold_seats + qty })
+        .eq('id', categoryId);
+
+      if (seatError) throw seatError;
+
+      const { count } = await supabase
+        .from('tickets')
+        .select('id', { count: 'exact', head: true })
+        .eq('seat_category_id', categoryId);
+
+      const prefix  = category.name.toUpperCase().replace(/\s+/g, '').substring(0, 4);
+      const nextNum = (count || 0) + 1;
+      const rows    = [];
+
+      for (let i = 0; i < qty; i++) {
+        rows.push({
+          purchase_id:      purchase.id,
+          event_id:         eventId,
+          seat_category_id: categoryId,
+          seat_number:      `${prefix}-${String(nextNum + i).padStart(3, '0')}`,
+          buyer_name:       buyerName.trim(),
+          buyer_email:      storedEmail,
+          buyer_phone:      buyerPhone.trim() || null,
+          qr_code:          uuidv4(),
+        });
+      }
+
+      const { data: insertedTickets, error: ticketError } = await supabase
+        .from('tickets')
+        .insert(rows)
+        .select();
+
+      if (ticketError) throw ticketError;
+      issuedTickets = insertedTickets || [];
+      ticketPdfBuffer = await generateTicketPDF(issuedTickets, category.events, category);
+    }
+
+    const invoicePdfBuffer = await generateInvoicePDF({
+      invoiceNumber,
+      createdAt:     purchase.created_at,
+      buyerName:     buyerName.trim(),
+      buyerEmail:    storedEmail,
+      buyerPhone:    buyerPhone.trim(),
+      eventName:     category.events?.name,
+      eventVenue:    category.events?.venue,
+      eventDate:     category.events?.date,
+      categoryName:  category.name,
+      quantity:      qty,
+      unitPrice:     effectiveUnit,
+      discount:      effectiveDisc,
+      totalAmount:   computedTotal,
+      paymentMethod,
+      deliveryType,
+      seatNumbers:   issuedTickets.map(t => t.seat_number),
+    });
+
+    let emailSent = false;
+    if (cleanEmail && sendEmail !== false) {
+      await sendOnSpotInvoiceEmail({
+        buyerEmail: cleanEmail,
+        buyerName:  buyerName.trim(),
+        eventName:  category.events?.name || 'Event',
+        categoryName: category.name,
+        quantity:   qty,
+        totalAmount: computedTotal,
+        paymentMethod,
+        deliveryType,
+        invoiceNumber,
+        invoicePdfBuffer,
+        ticketPdfBuffer,
+      });
+      emailSent = true;
+    }
+
+    res.status(201).json({
+      purchase,
+      invoiceNumber,
+      emailSent,
+      tickets: issuedTickets,
+    });
+  } catch (err) {
+    console.error('On-spot billing error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /admin/on-spot-billing/:id/invoice-pdf — download invoice PDF for a saved on-spot sale
+router.get('/on-spot-billing/:id/invoice-pdf', requireAdmin, async (req, res) => {
+  try {
+    const { data: purchase, error } = await supabase
+      .from('purchases')
+      .select('*, events(*), tickets(seat_number, seat_categories(name, price))')
+      .eq('id', req.params.id)
+      .single();
+
+    if (error || !purchase) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+
+    let categoryName = purchase.tickets?.[0]?.seat_categories?.name || 'Ticket';
+    let unitPrice    = Number(purchase.tickets?.[0]?.seat_categories?.price || 0);
+
+    if ((!categoryName || unitPrice === 0) && purchase.category_id) {
+      const { data: cat } = await supabase
+        .from('seat_categories')
+        .select('name, price')
+        .eq('id', purchase.category_id)
+        .maybeSingle();
+      if (cat) {
+        categoryName = cat.name;
+        unitPrice = Number(cat.price);
+      }
+    }
+
+    const qty = purchase.quantity || purchase.tickets?.length || 1;
+    if (unitPrice === 0 && Number(purchase.total_amount) > 0) {
+      unitPrice = Math.round(Number(purchase.total_amount) / qty);
+    }
+
+    const [invPart, methodPart] = (purchase.lemon_order_id || '').split('|');
+    const invoiceNumber = invPart && invPart.startsWith('INV-')
+      ? invPart
+      : `INV-${purchase.id.slice(-6).toUpperCase()}`;
+    const paymentMethod = methodPart || 'CASH';
+    const deliveryType  = purchase.added_by === 'onspot_eticket' ? 'eticket' : 'physical';
+
+    const pdfBuffer = await generateInvoicePDF({
+      invoiceNumber,
+      createdAt:     purchase.created_at,
+      buyerName:     purchase.buyer_name,
+      buyerEmail:    purchase.buyer_email,
+      buyerPhone:    purchase.buyer_phone,
+      eventName:     purchase.events?.name,
+      eventVenue:    purchase.events?.venue,
+      eventDate:     purchase.events?.date,
+      categoryName,
+      quantity:      qty,
+      unitPrice,
+      discount:      Math.max(0, unitPrice * qty - Number(purchase.total_amount)),
+      totalAmount:   Number(purchase.total_amount),
+      paymentMethod,
+      deliveryType,
+      seatNumbers:   (purchase.tickets || []).map(t => t.seat_number),
+    });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${invoiceNumber}.pdf"`);
+    res.send(pdfBuffer);
+  } catch (err) {
+    console.error('Invoice PDF download error:', err);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 module.exports = router;

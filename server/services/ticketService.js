@@ -19,7 +19,8 @@ async function generateTicketsAndSendEmails({
   buyerEmail,
   buyerPhone,
   totalAmount,
-  ticketNames
+  ticketNames,
+  sendEmail = true
 }) {
   // ── Fetch event and category ────────────────────────────────
   const { data: category, error: catError } = await supabase
@@ -67,19 +68,23 @@ async function generateTicketsAndSendEmails({
 
   if (ticketError) throw ticketError;
 
-  // ── Generate PDF ────────────────────────────────────────────
-  const pdfBuffer = await generateTicketPDF(tickets, event, category);
+  if (sendEmail && buyerEmail) {
+    // ── Generate PDF ────────────────────────────────────────────
+    const pdfBuffer = await generateTicketPDF(tickets, event, category);
 
-  // ── Send email: ticket PDF ────────────────────────────────
-  await sendTicketEmail({
-    buyerEmail,
-    buyerName,
-    eventName: event.name,
-    tickets,
-    pdfBuffer
-  });
+    // ── Send email: ticket PDF ────────────────────────────────
+    await sendTicketEmail({
+      buyerEmail,
+      buyerName,
+      eventName: event.name,
+      tickets,
+      pdfBuffer
+    });
 
-  console.log(`✅ ${quantity} ticket(s) generated and emailed to ${buyerEmail}`);
+    console.log(`✅ ${quantity} ticket(s) generated and emailed to ${buyerEmail}`);
+  } else {
+    console.log(`✅ ${quantity} ticket(s) generated (email skipped)`);
+  }
   return tickets;
 }
 

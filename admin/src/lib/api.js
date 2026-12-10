@@ -128,6 +128,23 @@ export async function createManualSale(payload) {
   })
 }
 
+export async function downloadSeparatePurchasePdfs(purchaseId, label) {
+  const url = `${BASE}/purchases/${purchaseId}/separate-pdfs`
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers: { 'x-admin-key': getStoredKey() },
+  })
+  if (!res.ok) {
+    let errMsg = `HTTP ${res.status}`
+    try { const j = await res.json(); errMsg = j.error || errMsg } catch (_) {}
+    throw new Error(errMsg)
+  }
+  const blob    = await res.blob()
+  const blobUrl = URL.createObjectURL(blob)
+  const safe    = (label || purchaseId.slice(-8)).replace(/[^a-zA-Z0-9_-]/g, '_')
+  return { blobUrl, filename: `tickets-${safe}.zip` }
+}
+
 export async function verifyWhatsappPurchase(id) {
   return request(`/purchases/${id}/verify-whatsapp`, { method: 'PATCH' })
 }
@@ -287,6 +304,59 @@ export async function voidSerialRange(payload) {
     headers: { 'Content-Type': 'application/json' },
     body:    JSON.stringify(payload),
   })
+}
+
+// ============================================================
+// EVENT PASSES
+// ============================================================
+
+export async function generateEventPassFile(formData, downloadMode = 'combined') {
+  const res = await fetch(`${BASE}/event-passes/pdf`, {
+    method:      'POST',
+    credentials: 'include',
+    headers:     { 'x-admin-key': getStoredKey() },
+    body:        formData,
+  })
+  if (!res.ok) {
+    let errMsg = `HTTP ${res.status}`
+    try { const j = await res.json(); errMsg = j.error || errMsg } catch (_) {}
+    throw new Error(errMsg)
+  }
+  const blob    = await res.blob()
+  const blobUrl = URL.createObjectURL(blob)
+  const ext     = downloadMode === 'separate' && res.headers.get('content-type')?.includes('zip') ? 'zip' : 'pdf'
+  return { blobUrl, filename: `event-passes-${Date.now()}.${ext}` }
+}
+
+// ============================================================
+// ON-SPOT EVENT DAY BILLING
+// ============================================================
+
+export async function getOnSpotBillings(eventId) {
+  const qs = eventId ? `?eventId=${eventId}` : ''
+  return request(`/on-spot-billing${qs}`)
+}
+
+export async function createOnSpotBilling(payload) {
+  return request('/on-spot-billing', {
+    method: 'POST',
+    body:   JSON.stringify(payload),
+  })
+}
+
+export async function downloadOnSpotInvoicePdf(purchaseId, invoiceNumber) {
+  const res = await fetch(`${BASE}/on-spot-billing/${purchaseId}/invoice-pdf`, {
+    credentials: 'include',
+    headers:     { 'x-admin-key': getStoredKey() },
+  })
+  if (!res.ok) {
+    let errMsg = `HTTP ${res.status}`
+    try { const j = await res.json(); errMsg = j.error || errMsg } catch (_) {}
+    throw new Error(errMsg)
+  }
+  const blob    = await res.blob()
+  const blobUrl = URL.createObjectURL(blob)
+  return { blobUrl, filename: `${invoiceNumber || 'invoice'}.pdf` }
 }
 
 // ============================================================

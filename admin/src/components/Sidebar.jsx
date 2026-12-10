@@ -6,6 +6,8 @@ const NAV = [
   { path: '/events',           icon: '🎭', label: 'Events'           },
   { path: '/purchases',        icon: '🧾', label: 'Purchases'        },
   { path: '/physical-tickets', icon: '🎟️', label: 'Physical Tickets' },
+  { path: '/event-passes',     icon: '🪪', label: 'Event Pass'       },
+  { path: '/on-spot-billing',  icon: '💵', label: 'On-Spot Billing'  },
   { path: '/scan',             icon: '📷', label: 'Scan Ticket'      },
   { path: '/portfolio',        icon: '🏆', label: 'Portfolio'        },
 ]

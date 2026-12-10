@@ -251,4 +251,95 @@ async function sendEventReminder({
   });
 }
 
-module.exports = { sendPaymentConfirmation, sendTicketEmail, sendEventReminder };
+// EMAIL 4 - On-Spot Event Day Billing Invoice (+ optional E-Ticket PDF)
+async function sendOnSpotInvoiceEmail({
+  buyerEmail,
+  buyerName,
+  eventName,
+  categoryName,
+  quantity,
+  totalAmount,
+  paymentMethod,
+  deliveryType,
+  invoiceNumber,
+  invoicePdfBuffer,
+  ticketPdfBuffer = null,
+}) {
+  const deliveryText = deliveryType === 'physical'
+    ? 'Your physical ticket(s) have been handed over to you on the spot. Your official invoice is attached below.'
+    : 'Your E-Ticket PDF (with scannable QR code) and official invoice are attached to this email.';
+
+  const html = `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: Arial, sans-serif; background: #f4f4f5; padding: 32px 16px; }
+    .wrap { max-width: 560px; margin: 0 auto; background: #fff; border-radius: 12px; overflow: hidden; }
+    .header { background: #0a0a0a; padding: 32px; text-align: center; }
+    .header h1 { color: #f59e0b; font-size: 24px; letter-spacing: 3px; margin-bottom: 6px; }
+    .header p { color: #9ca3af; font-size: 13px; }
+    .badge { display: inline-block; background: #f59e0b; color: #000; font-size: 11px; font-weight: 700; padding: 5px 16px; border-radius: 20px; margin-top: 12px; }
+    .body { padding: 30px 32px; }
+    .greeting { font-size: 18px; font-weight: 600; color: #111; margin-bottom: 8px; }
+    .subtitle { color: #6b7280; font-size: 14px; line-height: 1.5; margin-bottom: 22px; }
+    .card { background: #f9fafb; border-radius: 8px; padding: 12px 16px; margin-bottom: 10px; }
+    .card-label { font-size: 10px; font-weight: 700; color: #9ca3af; letter-spacing: 1px; text-transform: uppercase; margin-bottom: 3px; }
+    .card-value { font-size: 15px; font-weight: 600; color: #111; }
+    .total-row { background: #0a0a0a; border-radius: 8px; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; margin-top: 8px; }
+    .total-label { color: #9ca3af; font-size: 14px; }
+    .total-value { color: #f59e0b; font-size: 22px; font-weight: 700; }
+    .footer { background: #f9fafb; padding: 20px 32px; text-align: center; font-size: 12px; color: #9ca3af; border-top: 1px solid #f3f4f6; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <h1>${BRAND_NAME.toUpperCase()}</h1>
+      <p>${BRAND_TAGLINE}</p>
+      <span class="badge">INVOICE #${invoiceNumber}</span>
+    </div>
+    <div class="body">
+      <p class="greeting">Thank you, ${buyerName}!</p>
+      <p class="subtitle">${deliveryText}</p>
+      <div class="card"><div class="card-label">Event</div><div class="card-value">${eventName}</div></div>
+      <div class="card"><div class="card-label">Category & Quantity</div><div class="card-value">${categoryName} × ${quantity}</div></div>
+      <div class="card"><div class="card-label">Payment Method</div><div class="card-value">${(paymentMethod || 'Cash').toUpperCase()}</div></div>
+      <div class="total-row">
+        <span class="total-label">Total Paid</span>
+        <span class="total-value">PKR ${Number(totalAmount).toLocaleString()}</span>
+      </div>
+    </div>
+    <div class="footer"><p><strong>${BRAND_NAME}</strong> - ${BRAND_TAGLINE}</p></div>
+  </div>
+</body>
+</html>`;
+
+  const attachments = [
+    {
+      filename:    `invoice-${invoiceNumber}.pdf`,
+      content:     invoicePdfBuffer,
+      contentType: 'application/pdf',
+    },
+  ];
+
+  if (ticketPdfBuffer) {
+    attachments.push({
+      filename:    `tickets-${invoiceNumber}.pdf`,
+      content:     ticketPdfBuffer,
+      contentType: 'application/pdf',
+    });
+  }
+
+  await transporter.sendMail({
+    from:        FROM,
+    to:          buyerEmail,
+    subject:     `Invoice #${invoiceNumber} — ${eventName}`,
+    html,
+    attachments,
+  });
+}
+
+module.exports = { sendPaymentConfirmation, sendTicketEmail, sendEventReminder, sendOnSpotInvoiceEmail };

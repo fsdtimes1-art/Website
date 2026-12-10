@@ -10,6 +10,8 @@ import Purchases      from './pages/Purchases'
 import ScanTicket     from './pages/ScanTicket'
 import Portfolio      from './pages/Portfolio'
 import PhysicalTickets from './pages/PhysicalTickets'
+import EventPasses    from './pages/EventPasses'
+import OnSpotBilling  from './pages/OnSpotBilling'
 
 const SCANNER_SESSION_MS = 30 * 60 * 1000 // 30 minutes
 
@@ -136,6 +138,12 @@ export default function App() {
       } />
       <Route path="/physical-tickets" element={
         <RequireAuth><RequireAdmin><AdminShell><PhysicalTickets /></AdminShell></RequireAdmin></RequireAuth>
+      } />
+      <Route path="/event-passes" element={
+        <RequireAuth><RequireAdmin><AdminShell><EventPasses /></AdminShell></RequireAdmin></RequireAuth>
+      } />
+      <Route path="/on-spot-billing" element={
+        <RequireAuth><RequireAdmin><AdminShell><OnSpotBilling /></AdminShell></RequireAdmin></RequireAuth>
       } />
       <Route path="/portfolio" element={
         <RequireAuth><RequireAdmin><AdminShell><Portfolio /></AdminShell></RequireAdmin></RequireAuth>
