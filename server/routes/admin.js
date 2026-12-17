@@ -53,6 +53,21 @@ router.get('/me', (req, res) => {
   res.json({ role: req.role });
 });
 
+async function fetchAllAdminRows(buildQuery) {
+  const PAGE = 1000;
+  let from = 0;
+  const all = [];
+  while (true) {
+    const { data, error } = await buildQuery().range(from, from + PAGE - 1);
+    if (error) throw error;
+    const rows = data || [];
+    all.push(...rows);
+    if (rows.length < PAGE) break;
+    from += PAGE;
+  }
+  return all;
+}
+
 // ============================================================
 // DASHBOARD — admin only (supports optional ?eventId=...)
 // ============================================================
@@ -60,17 +75,14 @@ router.get('/dashboard', requireAdmin, async (req, res) => {
   try {
     const { eventId } = req.query;
 
-    const [eventsRes, purchasesRes, ticketsRes, physTicketRes] = await Promise.all([
+    const [eventsRes, allPurchases, allTickets, allPhysTickets] = await Promise.all([
       supabase.from('events').select('id, name, is_active, date'),
-      supabase.from('purchases').select('id, total_amount, status, event_id, created_at, added_by, quantity'),
-      supabase.from('tickets').select('id, event_id, scanned, voided'),
-      supabase.from('physical_tickets').select('id, status, scanned, event_id'),
+      fetchAllAdminRows(() => supabase.from('purchases').select('id, total_amount, status, event_id, created_at, added_by, quantity').order('id')),
+      fetchAllAdminRows(() => supabase.from('tickets').select('id, event_id, scanned, voided').order('id')),
+      fetchAllAdminRows(() => supabase.from('physical_tickets').select('id, status, scanned, event_id').order('id')),
     ]);
 
     const events         = eventsRes.data     || [];
-    const allPurchases   = purchasesRes.data  || [];
-    const allTickets     = ticketsRes.data    || [];
-    const allPhysTickets = physTicketRes.data || [];
 
     const purchases   = eventId ? allPurchases.filter(p => p.event_id === eventId)   : allPurchases;
     const tickets     = eventId ? allTickets.filter(t => t.event_id === eventId)     : allTickets;

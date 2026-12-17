@@ -15,6 +15,8 @@ import {
   createPhysicalBatch,
   getPhysicalTickets,
   activateSerialRange,
+  activatePhysicalBatches,
+  activateEventPhysicalTickets,
   voidSerialRange,
   getAdminEvents,
 } from '../lib/api'
@@ -621,11 +623,31 @@ function GeneratorTab({ events, onCreated, onToast }) {
 // TAB 3 — ACTIVATION
 // ═══════════════════════════════════════════════════════════════
 function ActivationTab({ batches, onToast, onRefresh }) {
-  const [batchId,    setBatchId]    = useState('')
-  const [fromSerial, setFromSerial] = useState('')
-  const [toSerial,   setToSerial]   = useState('')
-  const [submitting, setSubmitting] = useState(false)
-  const [voidMode,   setVoidMode]   = useState(false) // toggle between activate / void
+  const [batchId,       setBatchId]       = useState('')
+  const [fromSerial,    setFromSerial]    = useState('')
+  const [toSerial,      setToSerial]      = useState('')
+  const [submitting,    setSubmitting]    = useState(false)
+  const [voidMode,      setVoidMode]      = useState(false) // toggle between activate / void
+  const [activateScope, setActivateScope] = useState('range') // 'range' | 'batches' | 'event'
+  const [selectedIds,   setSelectedIds]   = useState([])
+  const [bulkEventId,   setBulkEventId]   = useState('')
+  const [forceLimit,    setForceLimit]    = useState(true)
+
+  const batchEvents = Array.from(
+    new Map(
+      batches
+        .filter(b => b.events?.id)
+        .map(b => [b.events.id, b.events])
+    ).values()
+  )
+
+  const batchesWithInactive = batches.filter(b => (b.ticketCounts?.inactive ?? 0) > 0)
+
+  const eventInactiveCount = bulkEventId
+    ? batches
+        .filter(b => b.event_id === bulkEventId)
+        .reduce((sum, b) => sum + (b.ticketCounts?.inactive ?? 0), 0)
+    : 0
 
   async function handleSubmit(e) {
     e.preventDefault()
@@ -637,18 +659,19 @@ function ActivationTab({ batches, onToast, onRefresh }) {
     }
 
     const count = to - from + 1
-    const action = voidMode ? 'void' : 'activate'
     const confirmed = window.confirm(
       `${voidMode ? '⚠️ VOID' : '✅ ACTIVATE'} serials ${from} → ${to} (${count} ticket${count !== 1 ? 's' : ''})?\n\n` +
       (voidMode
         ? 'Voided tickets CANNOT be scanned at the gate.'
-        : 'Activated tickets will count against the seat inventory.')
+        : 'Activated tickets will be scannable at the gate.')
     )
     if (!confirmed) return
 
     setSubmitting(true)
     try {
-      const payload = { batchId, fromSerial: from, toSerial: to }
+      const payload = voidMode
+        ? { batchId, fromSerial: from, toSerial: to }
+        : { batchId, fromSerial: from, toSerial: to, force: forceLimit }
       const result = voidMode
         ? await voidSerialRange(payload)
         : await activateSerialRange(payload)
@@ -670,111 +693,328 @@ function ActivationTab({ batches, onToast, onRefresh }) {
     }
   }
 
+  async function handleBulkBatches() {
+    if (selectedIds.length === 0) {
+      onToast('Select at least one batch', 'error')
+      return
+    }
+    const totalEst = batches
+      .filter(b => selectedIds.includes(b.id))
+      .reduce((s, b) => s + (b.ticketCounts?.inactive ?? 0), 0)
+
+    if (!window.confirm(`✅ Activate ALL ${totalEst} inactive tickets across ${selectedIds.length} selected batch(es)?`)) return
+
+    setSubmitting(true)
+    try {
+      const res = await activatePhysicalBatches(selectedIds, forceLimit)
+      onToast(`Activated ${res.activated} ticket(s) across ${res.batchesCount} batch(es)!`, 'success')
+      setSelectedIds([])
+      onRefresh()
+    } catch (err) {
+      onToast(err.message, 'error')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleActivateEvent() {
+    if (!bulkEventId) {
+      onToast('Please select an event', 'error')
+      return
+    }
+    const evName = batchEvents.find(e => e.id === bulkEventId)?.name || 'this event'
+    if (!window.confirm(`⚡ Activate ALL ${eventInactiveCount} inactive physical tickets for "${evName}"?`)) return
+
+    setSubmitting(true)
+    try {
+      const res = await activateEventPhysicalTickets(bulkEventId, forceLimit)
+      onToast(`Activated ${res.activated} physical ticket(s) for ${evName}!`, 'success')
+      onRefresh()
+    } catch (err) {
+      onToast(err.message, 'error')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const selectedBatch = batches.find(b => b.id === batchId)
 
   return (
-    <form onSubmit={handleSubmit}>
-      <div style={{ maxWidth: '540px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+    <div style={{ maxWidth: '640px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
 
-        {/* Mode toggle */}
-        <div style={{ display: 'flex', gap: '8px' }}>
-          <button type="button" style={S.pill(!voidMode)} onClick={() => setVoidMode(false)}>
-            ✅ Activate (Sell)
-          </button>
-          <button type="button" style={S.pill(voidMode)} onClick={() => setVoidMode(true)}>
-            ❌ Void
-          </button>
-        </div>
-
-        <div style={{
-          ...S.card, padding: '14px 18px',
-          background: voidMode ? 'rgba(239,68,68,0.05)' : 'rgba(245,158,11,0.05)',
-          borderColor: voidMode ? 'rgba(239,68,68,0.2)' : 'rgba(245,158,11,0.2)',
-        }}>
-          <p style={{ fontSize: '12px', color: voidMode ? '#f87171' : 'var(--gold)' }}>
-            {voidMode
-              ? '⚠️ Void cancels tickets permanently. Only tickets not yet scanned can be voided.'
-              : '✅ Activating marks tickets as sold and increments the event\'s sold seat count.'}
-          </p>
-        </div>
-
-        {/* Batch selector */}
-        <div>
-          <label style={S.label}>Batch</label>
-          <select
-            className="input"
-            value={batchId}
-            onChange={e => setBatchId(e.target.value)}
-            required
-          >
-            <option value="">— Select batch —</option>
-            {batches.map(b => (
-              <option key={b.id} value={b.id}>
-                {b.batch_ref} — {b.events?.name} / {b.seat_categories?.name}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {/* Batch info */}
-        {selectedBatch && (
-          <div style={{ ...S.card, padding: '14px 18px' }}>
-            <div style={{ display: 'flex', gap: '24px', flexWrap: 'wrap' }}>
-              {[
-                { label: 'Serials',  val: `${selectedBatch.start_serial} – ${selectedBatch.end_serial}` },
-                { label: 'Active',   val: selectedBatch.ticketCounts?.active   ?? 0 },
-                { label: 'Inactive', val: selectedBatch.ticketCounts?.inactive ?? 0 },
-                { label: 'Void',     val: selectedBatch.ticketCounts?.void     ?? 0 },
-              ].map(item => (
-                <div key={item.label}>
-                  <p style={S.label}>{item.label}</p>
-                  <p style={{ color: 'var(--white)', fontSize: '14px', fontWeight: '600' }}>{item.val}</p>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Serial range */}
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
-          <div>
-            <label style={S.label}>From Serial #</label>
-            <input
-              type="number" min={1} required
-              className="input"
-              placeholder={selectedBatch ? String(selectedBatch.start_serial) : '1'}
-              value={fromSerial}
-              onChange={e => setFromSerial(e.target.value)}
-            />
-          </div>
-          <div>
-            <label style={S.label}>To Serial #</label>
-            <input
-              type="number" min={1} required
-              className="input"
-              placeholder={selectedBatch ? String(selectedBatch.end_serial) : '50'}
-              value={toSerial}
-              onChange={e => setToSerial(e.target.value)}
-            />
-          </div>
-        </div>
-
-        {fromSerial && toSerial && !isNaN(parseInt(fromSerial)) && !isNaN(parseInt(toSerial)) && (
-          <p style={{ color: 'var(--gray-mid)', fontSize: '12px' }}>
-            {Math.max(0, parseInt(toSerial) - parseInt(fromSerial) + 1)} ticket(s) selected
-          </p>
-        )}
-
-        <button
-          type="submit"
-          disabled={submitting || !batchId || !fromSerial || !toSerial}
-          className={voidMode ? 'btn-danger' : 'btn-gold'}
-          style={{ padding: '13px 32px', opacity: submitting || !batchId ? 0.5 : 1 }}
-        >
-          {submitting ? '⏳ Processing…' : voidMode ? '❌ Void Range' : '✅ Activate Range'}
+      {/* Mode toggle */}
+      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+        <button type="button" style={S.pill(!voidMode)} onClick={() => setVoidMode(false)}>
+          ✅ Activate (Sell)
+        </button>
+        <button type="button" style={S.pill(voidMode)} onClick={() => setVoidMode(true)}>
+          ❌ Void
         </button>
       </div>
-    </form>
+
+      {/* Sub-mode pills for Activate */}
+      {!voidMode && (
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          {[
+            { key: 'range',   label: '🎯 Serial Range'          },
+            { key: 'batches', label: '📦 Multiple Batches'      },
+            { key: 'event',   label: '⚡ Entire Event (1-Click)' },
+          ].map(m => (
+            <button
+              key={m.key}
+              type="button"
+              onClick={() => setActivateScope(m.key)}
+              style={{
+                padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', fontSize: '12px',
+                fontWeight: activateScope === m.key ? '700' : '500',
+                background: activateScope === m.key ? 'rgba(245,158,11,0.16)' : 'var(--black-2)',
+                border: activateScope === m.key ? '1px solid var(--gold)' : '1px solid rgba(255,255,255,0.08)',
+                color: activateScope === m.key ? 'var(--gold)' : 'var(--gray-light)',
+              }}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Force / Seat Limit Override option */}
+      {!voidMode && (
+        <label style={{
+          display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer',
+          background: 'rgba(245,158,11,0.06)', border: '1px solid rgba(245,158,11,0.2)',
+          borderRadius: '10px', padding: '11px 14px', fontSize: '12px', color: 'var(--gray-light)',
+        }}>
+          <input
+            type="checkbox"
+            checked={forceLimit}
+            onChange={e => setForceLimit(e.target.checked)}
+            style={{ accentColor: 'var(--gold)', width: '16px', height: '16px', cursor: 'pointer' }}
+          />
+          <span>
+            <strong style={{ color: 'var(--gold)' }}>Override seat capacity limit if exceeded</strong>
+            <span style={{ display: 'block', color: 'var(--gray-mid)', fontSize: '11px' }}>
+              Recommended for event day: automatically expands category capacity if physical + online tickets exceed total_seats
+            </span>
+          </span>
+        </label>
+      )}
+
+      {/* ── SCOPE: MULTIPLE BATCHES ── */}
+      {!voidMode && activateScope === 'batches' && (
+        <div style={{ ...S.card, padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+            <p style={{ color: 'var(--white)', fontSize: '14px', fontWeight: '600' }}>
+              Select Batches to Activate ({batchesWithInactive.length} with inactive tickets)
+            </p>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={() => setSelectedIds(batchesWithInactive.map(b => b.id))}
+                style={{ background: 'transparent', border: '1px solid rgba(245,158,11,0.35)', color: 'var(--gold)', fontSize: '11px', padding: '4px 10px', borderRadius: '6px', cursor: 'pointer' }}
+              >
+                Select All Inactive
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                style={{ background: 'transparent', border: '1px solid rgba(255,255,255,0.12)', color: 'var(--gray-mid)', fontSize: '11px', padding: '4px 10px', borderRadius: '6px', cursor: 'pointer' }}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+
+          {batchesWithInactive.length === 0 ? (
+            <p style={{ color: '#4ade80', fontSize: '13px' }}>✅ All batches are already 100% active!</p>
+          ) : (
+            <div style={{ maxHeight: '300px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {batchesWithInactive.map(b => {
+                const checked = selectedIds.includes(b.id)
+                return (
+                  <label
+                    key={b.id}
+                    style={{
+                      display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+                      background: checked ? 'rgba(245,158,11,0.1)' : 'var(--black-3)',
+                      border: checked ? '1px solid rgba(245,158,11,0.4)' : '1px solid rgba(255,255,255,0.06)',
+                      borderRadius: '8px', padding: '10px 12px', cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => setSelectedIds(prev => prev.includes(b.id) ? prev.filter(x => x !== b.id) : [...prev, b.id])}
+                        style={{ accentColor: 'var(--gold)', width: '16px', height: '16px' }}
+                      />
+                      <div>
+                        <p style={{ color: 'var(--white)', fontSize: '13px', fontWeight: '600' }}>
+                          {b.batch_ref} — {b.events?.name}
+                        </p>
+                        <p style={{ color: 'var(--gray-mid)', fontSize: '11px' }}>
+                          {b.seat_categories?.name} · Serials {b.start_serial}–{b.end_serial}
+                        </p>
+                      </div>
+                    </div>
+                    <span style={{ color: 'var(--gold)', fontSize: '12px', fontWeight: '700' }}>
+                      {b.ticketCounts?.inactive ?? 0} inactive
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+          )}
+
+          <button
+            type="button"
+            disabled={submitting || selectedIds.length === 0}
+            onClick={handleBulkBatches}
+            className="btn-gold"
+            style={{ padding: '13px 32px', opacity: submitting || selectedIds.length === 0 ? 0.5 : 1 }}
+          >
+            {submitting ? '⏳ Activating…' : `✅ Activate ${selectedIds.length} Selected Batch(es)`}
+          </button>
+        </div>
+      )}
+
+      {/* ── SCOPE: ENTIRE EVENT (1-CLICK) ── */}
+      {!voidMode && activateScope === 'event' && (
+        <div style={{ ...S.card, padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div>
+            <label style={S.label}>Select Event</label>
+            <select
+              className="input"
+              value={bulkEventId}
+              onChange={e => setBulkEventId(e.target.value)}
+            >
+              <option value="">— Choose Event —</option>
+              {batchEvents.map(ev => (
+                <option key={ev.id} value={ev.id}>{ev.name}</option>
+              ))}
+            </select>
+          </div>
+
+          {bulkEventId && (
+            <div style={{
+              background: 'var(--black-3)', borderRadius: '10px', padding: '14px 16px',
+              display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+            }}>
+              <span style={{ color: 'var(--gray-light)', fontSize: '13px' }}>
+                Inactive physical tickets ready to activate:
+              </span>
+              <span style={{ fontFamily: 'var(--font-display)', fontSize: '26px', color: eventInactiveCount > 0 ? 'var(--gold)' : '#4ade80' }}>
+                {eventInactiveCount}
+              </span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            disabled={submitting || !bulkEventId || eventInactiveCount === 0}
+            onClick={handleActivateEvent}
+            className="btn-gold"
+            style={{ padding: '13px 32px', opacity: submitting || !bulkEventId || eventInactiveCount === 0 ? 0.5 : 1 }}
+          >
+            {submitting ? '⏳ Activating All…' : `⚡ Activate All ${eventInactiveCount} Event Tickets`}
+          </button>
+        </div>
+      )}
+
+      {/* ── SCOPE: SINGLE SERIAL RANGE (OR VOID) ── */}
+      {(voidMode || activateScope === 'range') && (
+        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          <div style={{
+            ...S.card, padding: '14px 18px',
+            background: voidMode ? 'rgba(239,68,68,0.05)' : 'rgba(245,158,11,0.05)',
+            borderColor: voidMode ? 'rgba(239,68,68,0.2)' : 'rgba(245,158,11,0.2)',
+          }}>
+            <p style={{ fontSize: '12px', color: voidMode ? '#f87171' : 'var(--gold)' }}>
+              {voidMode
+                ? '⚠️ Void cancels tickets permanently. Only tickets not yet scanned can be voided.'
+                : '✅ Activating marks tickets as sold and makes them valid for gate scanning.'}
+            </p>
+          </div>
+
+          {/* Batch selector */}
+          <div>
+            <label style={S.label}>Batch</label>
+            <select
+              className="input"
+              value={batchId}
+              onChange={e => setBatchId(e.target.value)}
+              required
+            >
+              <option value="">— Select batch —</option>
+              {batches.map(b => (
+                <option key={b.id} value={b.id}>
+                  {b.batch_ref} — {b.events?.name} / {b.seat_categories?.name} ({b.ticketCounts?.inactive ?? 0} inactive)
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Batch info */}
+          {selectedBatch && (
+            <div style={{ ...S.card, padding: '14px 18px' }}>
+              <div style={{ display: 'flex', gap: '24px', flexWrap: 'wrap' }}>
+                {[
+                  { label: 'Serials',  val: `${selectedBatch.start_serial} – ${selectedBatch.end_serial}` },
+                  { label: 'Active',   val: selectedBatch.ticketCounts?.active   ?? 0 },
+                  { label: 'Inactive', val: selectedBatch.ticketCounts?.inactive ?? 0 },
+                  { label: 'Void',     val: selectedBatch.ticketCounts?.void     ?? 0 },
+                ].map(item => (
+                  <div key={item.label}>
+                    <p style={S.label}>{item.label}</p>
+                    <p style={{ color: 'var(--white)', fontSize: '14px', fontWeight: '600' }}>{item.val}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Serial range */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+            <div>
+              <label style={S.label}>From Serial #</label>
+              <input
+                type="number" min={1} required
+                className="input"
+                placeholder={selectedBatch ? String(selectedBatch.start_serial) : '1'}
+                value={fromSerial}
+                onChange={e => setFromSerial(e.target.value)}
+              />
+            </div>
+            <div>
+              <label style={S.label}>To Serial #</label>
+              <input
+                type="number" min={1} required
+                className="input"
+                placeholder={selectedBatch ? String(selectedBatch.end_serial) : '50'}
+                value={toSerial}
+                onChange={e => setToSerial(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {fromSerial && toSerial && !isNaN(parseInt(fromSerial)) && !isNaN(parseInt(toSerial)) && (
+            <p style={{ color: 'var(--gray-mid)', fontSize: '12px' }}>
+              {Math.max(0, parseInt(toSerial) - parseInt(fromSerial) + 1)} ticket(s) selected
+            </p>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting || !batchId || !fromSerial || !toSerial}
+            className={voidMode ? 'btn-danger' : 'btn-gold'}
+            style={{ padding: '13px 32px', opacity: submitting || !batchId ? 0.5 : 1 }}
+          >
+            {submitting ? '⏳ Processing…' : voidMode ? '❌ Void Range' : '✅ Activate Range'}
+          </button>
+        </form>
+      )}
+
+    </div>
   )
 }
 

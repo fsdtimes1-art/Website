@@ -299,6 +299,22 @@ export async function activateSerialRange(payload) {
   })
 }
 
+export async function activatePhysicalBatches(batchIds, force = true) {
+  return ptRequest('/tickets/activate-batches', {
+    method:  'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body:    JSON.stringify({ batchIds, force }),
+  })
+}
+
+export async function activateEventPhysicalTickets(eventId, force = true) {
+  return ptRequest('/tickets/activate-event', {
+    method:  'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body:    JSON.stringify({ eventId, force }),
+  })
+}
+
 export async function voidSerialRange(payload) {
   return ptRequest('/tickets/void', {
     method:  'POST',

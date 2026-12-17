@@ -35,6 +35,24 @@ const upload = multer({
 });
 
 // ============================================================
+// HELPER: paginate Supabase queries past the default 1,000-row cap
+// ============================================================
+async function fetchAllRows(buildQuery) {
+  const PAGE = 1000;
+  let from = 0;
+  const all = [];
+  while (true) {
+    const { data, error } = await buildQuery().range(from, from + PAGE - 1);
+    if (error) throw error;
+    const rows = data || [];
+    all.push(...rows);
+    if (rows.length < PAGE) break;
+    from += PAGE;
+  }
+  return all;
+}
+
+// ============================================================
 // HELPER: auto-increment batch reference
 // ============================================================
 async function nextBatchRef() {
@@ -65,15 +83,13 @@ async function nextBatchRef() {
 // ============================================================
 router.get('/stats', async (req, res) => {
   try {
-    const [batchRes, ticketRes] = await Promise.all([
+    const [batchRes, tickets] = await Promise.all([
       supabase.from('physical_ticket_batches').select('id', { count: 'exact', head: true }),
-      supabase.from('physical_tickets').select('status, scanned'),
+      fetchAllRows(() => supabase.from('physical_tickets').select('status, scanned').order('id')),
     ]);
 
     if (batchRes.error) throw batchRes.error;
-    if (ticketRes.error) throw ticketRes.error;
 
-    const tickets = ticketRes.data || [];
     const total     = tickets.length;
     const active    = tickets.filter(t => t.status === 'active').length;
     const inactive  = tickets.filter(t => t.status === 'inactive').length;
@@ -116,14 +132,15 @@ router.get('/batches', async (req, res) => {
     let countsMap = {};
 
     if (batchIds.length > 0) {
-      const { data: counts, error: cErr } = await supabase
-        .from('physical_tickets')
-        .select('batch_id, status, scanned')
-        .in('batch_id', batchIds);
+      const counts = await fetchAllRows(() =>
+        supabase
+          .from('physical_tickets')
+          .select('batch_id, status, scanned')
+          .in('batch_id', batchIds)
+          .order('id')
+      );
 
-      if (cErr) throw cErr;
-
-      (counts || []).forEach(t => {
+      counts.forEach(t => {
         if (!countsMap[t.batch_id]) {
           countsMap[t.batch_id] = { active: 0, inactive: 0, void: 0, scanned: 0 };
         }
@@ -502,22 +519,96 @@ router.get('/tickets', async (req, res) => {
 });
 
 // ============================================================
+// HELPER: safely activate a list of inactive physical_tickets rows
+// Checks seat_categories BEFORE updating physical_tickets, chunks IDs by 200,
+// and if force=true expands total_seats when physical count exceeds cap.
+// ============================================================
+async function activateTicketsHelper(toActivate, adminAccount, force = false) {
+  if (!toActivate || toActivate.length === 0) {
+    return { activated: 0 };
+  }
+
+  // Group count by seat_category_id
+  const countByCat = {};
+  toActivate.forEach(t => {
+    countByCat[t.seat_category_id] = (countByCat[t.seat_category_id] || 0) + 1;
+  });
+
+  // 1. Validate seat limits FIRST (before mutating physical_tickets)
+  const catUpdates = [];
+  for (const [catId, qty] of Object.entries(countByCat)) {
+    const { data: cat, error: catErr } = await supabase
+      .from('seat_categories')
+      .select('id, name, sold_seats, total_seats')
+      .eq('id', catId)
+      .single();
+
+    if (catErr || !cat) throw catErr || new Error('Seat category not found');
+
+    const newSold = Number(cat.sold_seats || 0) + qty;
+    if (!force && newSold > Number(cat.total_seats || 0)) {
+      const remaining = Math.max(0, Number(cat.total_seats || 0) - Number(cat.sold_seats || 0));
+      const err = new Error(
+        `Activation would exceed total seats (${cat.total_seats}) for "${cat.name}". Only ${remaining} seat(s) remaining. Enable "Override seat limit" to activate anyway.`
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
+    catUpdates.push({
+      id:         catId,
+      sold_seats: newSold,
+      total_seats: Math.max(Number(cat.total_seats || 0), newSold),
+    });
+  }
+
+  // 2. Activate physical_tickets in chunks of 200
+  const ids   = toActivate.map(t => t.id);
+  const now   = new Date().toISOString();
+  const CHUNK = 200;
+
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const slice = ids.slice(i, i + CHUNK);
+    const { error: updateErr } = await supabase
+      .from('physical_tickets')
+      .update({
+        status:       'active',
+        activated_at: now,
+        activated_by: adminAccount || 'admin',
+      })
+      .in('id', slice);
+
+    if (updateErr) throw updateErr;
+  }
+
+  // 3. Update seat_categories sold_seats (and total_seats if force expanded it)
+  for (const upd of catUpdates) {
+    const { error: seatErr } = await supabase
+      .from('seat_categories')
+      .update({ sold_seats: upd.sold_seats, total_seats: upd.total_seats })
+      .eq('id', upd.id);
+    if (seatErr) throw seatErr;
+  }
+
+  return { activated: ids.length };
+}
+
+// ============================================================
 // POST /api/admin/physical-tickets/tickets/activate
 // Activate a range of serials (from sold/distributed tickets)
-// Body: { batchId, fromSerial, toSerial }
+// Body: { batchId, fromSerial, toSerial, force }
 // ============================================================
 router.post('/tickets/activate', async (req, res) => {
   try {
-    const { batchId, fromSerial, toSerial } = req.body;
+    const { batchId, fromSerial, toSerial, force = false } = req.body;
 
     if (!batchId || fromSerial == null || toSerial == null) {
       return res.status(400).json({ error: 'batchId, fromSerial, and toSerial are required' });
     }
-    if (fromSerial > toSerial) {
+    if (Number(fromSerial) > Number(toSerial)) {
       return res.status(400).json({ error: 'fromSerial must be <= toSerial' });
     }
 
-    // Fetch batch to build serial code range
     const { data: batch, error: bErr } = await supabase
       .from('physical_ticket_batches')
       .select('batch_ref, seat_category_id')
@@ -530,65 +621,99 @@ router.post('/tickets/activate', async (req, res) => {
     const fromCode = `PT-${year}-${String(fromSerial).padStart(6, '0')}`;
     const toCode   = `PT-${year}-${String(toSerial).padStart(6, '0')}`;
 
-    // Fetch tickets to activate (must be inactive and belong to this batch)
-    const { data: toActivate, error: fetchErr } = await supabase
-      .from('physical_tickets')
-      .select('id, status, serial_code')
-      .eq('batch_id', batchId)
-      .gte('serial_code', fromCode)
-      .lte('serial_code', toCode)
-      .eq('status', 'inactive');
+    const toActivate = await fetchAllRows(() =>
+      supabase
+        .from('physical_tickets')
+        .select('id, status, serial_code, seat_category_id')
+        .eq('batch_id', batchId)
+        .gte('serial_code', fromCode)
+        .lte('serial_code', toCode)
+        .eq('status', 'inactive')
+        .order('id')
+    );
 
-    if (fetchErr) throw fetchErr;
     if (!toActivate || toActivate.length === 0) {
       return res.status(400).json({
         error: 'No inactive tickets found in that range for this batch. Verify the serial numbers.',
       });
     }
 
-    const ids = toActivate.map(t => t.id);
-    const now = new Date().toISOString();
-
-    // Activate tickets
-    const { error: updateErr } = await supabase
-      .from('physical_tickets')
-      .update({ status: 'active', activated_at: now, activated_by: req.adminAccount || 'admin' })
-      .in('id', ids);
-
-    if (updateErr) throw updateErr;
-
-    // Atomically increment sold_seats on seat_category
-    const qty = toActivate.length;
-    const { data: cat, error: catErr } = await supabase
-      .from('seat_categories')
-      .select('sold_seats, total_seats')
-      .eq('id', batch.seat_category_id)
-      .single();
-
-    if (catErr) throw catErr;
-
-    const newSold = cat.sold_seats + qty;
-    if (newSold > cat.total_seats) {
-      return res.status(400).json({
-        error: `Activation would exceed total seats (${cat.total_seats}). Only ${cat.total_seats - cat.sold_seats} seats remaining.`,
-      });
-    }
-
-    const { error: seatErr } = await supabase
-      .from('seat_categories')
-      .update({ sold_seats: newSold })
-      .eq('id', batch.seat_category_id);
-
-    if (seatErr) throw seatErr;
+    const result = await activateTicketsHelper(toActivate, req.adminAccount, Boolean(force));
 
     res.json({
-      activated:  qty,
+      activated:  result.activated,
       fromSerial: fromCode,
       toSerial:   toCode,
     });
   } catch (err) {
     console.error('Activate serials error:', err);
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+// ============================================================
+// POST /api/admin/physical-tickets/tickets/activate-batches
+// Bulk activate ALL inactive tickets in the selected batchIds
+// Body: { batchIds: string[], force?: boolean }
+// ============================================================
+router.post('/tickets/activate-batches', async (req, res) => {
+  try {
+    const { batchIds, force = true } = req.body;
+    if (!Array.isArray(batchIds) || batchIds.length === 0) {
+      return res.status(400).json({ error: 'Select at least one batch to activate' });
+    }
+
+    const toActivate = await fetchAllRows(() =>
+      supabase
+        .from('physical_tickets')
+        .select('id, status, serial_code, seat_category_id')
+        .in('batch_id', batchIds)
+        .eq('status', 'inactive')
+        .order('id')
+    );
+
+    if (toActivate.length === 0) {
+      return res.status(400).json({ error: 'All tickets in the selected batches are already active or voided.' });
+    }
+
+    const result = await activateTicketsHelper(toActivate, req.adminAccount, Boolean(force));
+    res.json({ activated: result.activated, batchesCount: batchIds.length });
+  } catch (err) {
+    console.error('Bulk activate batches error:', err);
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+// ============================================================
+// POST /api/admin/physical-tickets/tickets/activate-event
+// One-click activate ALL inactive physical tickets for an entire event
+// Body: { eventId: string, force?: boolean }
+// ============================================================
+router.post('/tickets/activate-event', async (req, res) => {
+  try {
+    const { eventId, force = true } = req.body;
+    if (!eventId) {
+      return res.status(400).json({ error: 'eventId is required' });
+    }
+
+    const toActivate = await fetchAllRows(() =>
+      supabase
+        .from('physical_tickets')
+        .select('id, status, serial_code, seat_category_id')
+        .eq('event_id', eventId)
+        .eq('status', 'inactive')
+        .order('id')
+    );
+
+    if (toActivate.length === 0) {
+      return res.status(400).json({ error: 'No inactive physical tickets found for this event.' });
+    }
+
+    const result = await activateTicketsHelper(toActivate, req.adminAccount, Boolean(force));
+    res.json({ activated: result.activated, eventId });
+  } catch (err) {
+    console.error('Activate event physical tickets error:', err);
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
