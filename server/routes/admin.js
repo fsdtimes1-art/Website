@@ -1223,4 +1223,56 @@ router.delete('/on-spot-billing/:id', async (req, res) => {
   }
 });
 
+// GET /admin/tickets/scanned-report?eventId=... — combined scan report across ALL devices (admin + scanner)
+router.get('/tickets/scanned-report', async (req, res) => {
+  try {
+    const { eventId } = req.query;
+
+    const [eTickets, pTickets] = await Promise.all([
+      fetchAllAdminRows(() => {
+        let q = supabase
+          .from('tickets')
+          .select('id, seat_number, buyer_name, buyer_email, buyer_phone, scanned, scanned_at, event_id, events(name), seat_categories(name)')
+          .eq('scanned', true)
+          .order('scanned_at', { ascending: false });
+        if (eventId) q = q.eq('event_id', eventId);
+        return q;
+      }),
+      fetchAllAdminRows(() => {
+        let q = supabase
+          .from('physical_tickets')
+          .select('id, serial_code, status, scanned, scanned_at, activated_by, event_id, events(name), seat_categories(name)')
+          .eq('scanned', true)
+          .order('scanned_at', { ascending: false });
+        if (eventId) q = q.eq('event_id', eventId);
+        return q;
+      }),
+    ]);
+
+    const combined = [
+      ...eTickets.map(t => ({
+        ticketType: 'E-Ticket',
+        seat:       t.seat_number || '—',
+        buyerName:  t.buyer_name || '—',
+        category:   t.seat_categories?.name || '—',
+        event:      t.events?.name || '—',
+        scannedAt:  t.scanned_at,
+      })),
+      ...pTickets.map(t => ({
+        ticketType: 'Physical',
+        seat:       t.serial_code || '—',
+        buyerName:  'Physical Holder',
+        category:   t.seat_categories?.name || '—',
+        event:      t.events?.name || '—',
+        scannedAt:  t.scanned_at,
+      })),
+    ].sort((a, b) => new Date(b.scannedAt || 0) - new Date(a.scannedAt || 0));
+
+    res.json({ total: combined.length, scans: combined });
+  } catch (err) {
+    console.error('Scanned report error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 module.exports = router;

@@ -203,6 +203,11 @@ export async function verifyTicket(qrCode) {
   return request(`/tickets/verify/${qrCode}`, { method: 'POST' }, false)
 }
 
+export async function getScannedReport(eventId) {
+  const qs = eventId ? `?eventId=${eventId}` : ''
+  return request(`/tickets/scanned-report${qs}`)
+}
+
 // ============================================================
 // PHYSICAL TICKETS
 // ============================================================

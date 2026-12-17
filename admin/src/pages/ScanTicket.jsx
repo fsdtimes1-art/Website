@@ -6,7 +6,7 @@
 // the session report as CSV at the end.
 
 import { useEffect, useRef, useState } from 'react'
-import { verifyTicket, getAdminEvents } from '../lib/api'
+import { verifyTicket, getAdminEvents, getScannedReport } from '../lib/api'
 
 // ── Helpers ────────────────────────────────────────────────────
 const SESSION_KEY = 'ft_scan_session'
@@ -311,10 +311,41 @@ export default function ScanTicket() {
   const verifyingRef      = useRef(false)
   const flashTimerRef     = useRef(null)
   const kioskRef          = useRef(null)
+  const wasScanningRef    = useRef(false)
+  const wakeLockRef       = useRef(null)
+  const [exportingAll,    setExportingAll]    = useState(false)
 
   useEffect(() => { autoScanRef.current = autoScan }, [autoScan])
   useEffect(() => { soundEnabledRef.current = soundEnabled }, [soundEnabled])
   useEffect(() => { cooldownRef.current = cooldownMs }, [cooldownMs])
+
+  // Keep mobile screen awake while scanning + auto-resume camera when returning from background
+  useEffect(() => {
+    async function requestWakeLock() {
+      try {
+        if ('wakeLock' in navigator && wasScanningRef.current && !wakeLockRef.current) {
+          wakeLockRef.current = await navigator.wakeLock.request('screen')
+        }
+      } catch {}
+    }
+
+    function handleVisibility() {
+      if (document.visibilityState === 'visible' && wasScanningRef.current) {
+        requestWakeLock()
+        const track = streamRef.current?.getVideoTracks?.()[0]
+        if (!track || track.readyState !== 'live') {
+          startCamera()
+        }
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility)
+      try { wakeLockRef.current?.release?.() } catch {}
+      wakeLockRef.current = null
+    }
+  }, [])
 
   // ── jsQR as a REF (not state) — critical for RAF closure correctness.
   // If stored as state, scanFrame captures the value at render time and
@@ -369,7 +400,13 @@ export default function ScanTicket() {
       if (videoRef.current) {
         videoRef.current.srcObject = stream
         await videoRef.current.play()
+        wasScanningRef.current = true
         setMode('scanning')
+        try {
+          if ('wakeLock' in navigator && !wakeLockRef.current) {
+            wakeLockRef.current = await navigator.wakeLock.request('screen')
+          }
+        } catch {}
         rafRef.current = requestAnimationFrame(scanFrame)
       }
     } catch (err) {
@@ -378,6 +415,9 @@ export default function ScanTicket() {
   }
 
   function stopCamera() {
+    wasScanningRef.current = false
+    try { wakeLockRef.current?.release?.() } catch {}
+    wakeLockRef.current = null
     if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = null }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach(t => t.stop())
@@ -552,6 +592,38 @@ export default function ScanTicket() {
     setShowEndModal(false)
   }
 
+  async function handleExportServerAll() {
+    setExportingAll(true)
+    try {
+      const evId   = session?.eventId || ''
+      const evName = session?.eventName || 'all-events'
+      const data   = await getScannedReport(evId)
+      const rows   = (data.scans || []).map(s => [
+        s.ticketType,
+        s.seat,
+        s.buyerName,
+        s.category,
+        s.event,
+        s.scannedAt ? new Date(s.scannedAt).toLocaleString('en-PK', { timeZone: 'Asia/Karachi', hour12: true }) : '—',
+      ].map(v => `"${String(v).replace(/"/g, '""')}"`))
+
+      const headers = ['Type', 'Seat / Serial', 'Holder Name', 'Category', 'Event', 'Scanned At']
+      const csv  = [headers.join(','), ...rows.map(r => r.join(','))].join('\r\n')
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+      const url  = URL.createObjectURL(blob)
+      const a    = document.createElement('a')
+      const slug = evName.replace(/\s+/g, '-').toLowerCase()
+      a.href     = url
+      a.download = `all-mobiles-scans-${slug}-${new Date().toISOString().split('T')[0]}.csv`
+      document.body.appendChild(a); a.click(); document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      alert(`Export failed: ${err.message}`)
+    } finally {
+      setExportingAll(false)
+    }
+  }
+
   // ── Render ───────────────────────────────────────────────────
   return (
     <div ref={kioskRef} style={{ padding: '36px 40px', maxWidth: '1320px', background: 'var(--black)' }}>
@@ -582,7 +654,7 @@ export default function ScanTicket() {
             <p style={{ color: 'var(--gray-mid)', fontSize: '11px', marginTop: '2px' }}>
               {session.scans.length} scan{session.scans.length !== 1 ? 's' : ''} · started {new Date(session.startedAt).toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour12: true })}
             </p>
-            <div style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
+            <div style={{ display: 'flex', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
               <button
                 onClick={() => exportSessionCSV(session)}
                 style={{
@@ -591,7 +663,19 @@ export default function ScanTicket() {
                   borderRadius: '8px', cursor: 'pointer',
                 }}
               >
-                ⬇ Export CSV
+                ⬇ This Phone CSV
+              </button>
+              <button
+                onClick={handleExportServerAll}
+                disabled={exportingAll}
+                title="Download combined scan report from ALL 3-4 mobiles synced via server"
+                style={{
+                  background: 'rgba(34,197,94,0.15)', border: '1px solid rgba(34,197,94,0.35)',
+                  color: '#4ade80', fontSize: '11px', fontWeight: '700', padding: '6px 12px',
+                  borderRadius: '8px', cursor: exportingAll ? 'not-allowed' : 'pointer',
+                }}
+              >
+                {exportingAll ? '⏳…' : '📊 All Mobiles CSV'}
               </button>
               <button
                 onClick={() => setShowEndModal(true)}
@@ -606,13 +690,27 @@ export default function ScanTicket() {
             </div>
           </div>
         ) : (
-          <button
-            onClick={() => setShowStartModal(true)}
-            className="btn-ghost"
-            style={{ fontSize: '13px', padding: '10px 18px' }}
-          >
-            📋 Start Scan Session
-          </button>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              onClick={() => setShowStartModal(true)}
+              className="btn-ghost"
+              style={{ fontSize: '13px', padding: '10px 18px' }}
+            >
+              📋 Start Scan Session
+            </button>
+            <button
+              onClick={handleExportServerAll}
+              disabled={exportingAll}
+              title="Download combined scan report from ALL mobiles synced via server"
+              style={{
+                background: 'rgba(34,197,94,0.12)', border: '1px solid rgba(34,197,94,0.3)',
+                color: '#4ade80', fontSize: '12px', fontWeight: '700', padding: '10px 16px',
+                borderRadius: '8px', cursor: exportingAll ? 'not-allowed' : 'pointer',
+              }}
+            >
+              {exportingAll ? '⏳ Exporting…' : '📊 Export All Mobiles CSV'}
+            </button>
+          </div>
         )}
       </div>
 
