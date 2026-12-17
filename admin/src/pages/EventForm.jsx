@@ -313,6 +313,8 @@ export default function EventForm() {
                             return `Category ${i+1}: service fee must be zero or more.`
       if (!c.total_seats || isNaN(Number(c.total_seats)) || Number(c.total_seats) < 1)
                             return `Category ${i+1}: seat count must be at least 1.`
+      if (c.sold_seats > 0 && Number(c.total_seats) < Number(c.sold_seats))
+                            return `Category ${i+1}: total seats cannot be less than already sold (${c.sold_seats}).`
     }
     for (let i = 0; i < form.discounts.length; i++) {
       const d = form.discounts[i]
@@ -1042,10 +1044,8 @@ function CategoryRow({ cat, index, total, onChange, onRemove }) {
           <label style={catLabelStyle}>Total Seats *</label>
           <input className="input" name="total_seats" type="number"
             placeholder="100" value={cat.total_seats}
-            onChange={e => onChange(index, e)} min="1"
-            disabled={hasSales}
-            title={hasSales ? 'Cannot reduce seats after sales have been made' : ''}
-            style={{ opacity: hasSales ? 0.6 : 1 }} />
+            onChange={e => onChange(index, e)} min={hasSales ? cat.sold_seats : 1}
+            title={hasSales ? `Minimum ${cat.sold_seats} (already sold). You can increase seats anytime.` : ''} />
         </div>
       </div>
     </div>

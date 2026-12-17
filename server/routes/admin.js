@@ -267,6 +267,16 @@ router.put('/events/:id', requireAdmin, async (req, res) => {
     if (categories && categories.length > 0) {
       for (const cat of categories) {
         if (cat.id) {
+          const { data: existingCat } = await supabase
+            .from('seat_categories')
+            .select('sold_seats')
+            .eq('id', cat.id)
+            .single();
+          if (existingCat && Number(cat.total_seats) < Number(existingCat.sold_seats || 0)) {
+            return res.status(400).json({
+              error: `Total seats for "${cat.name}" cannot be less than already sold seats (${existingCat.sold_seats}).`,
+            });
+          }
           await supabase
             .from('seat_categories')
             .update({ name: cat.name, price: cat.price, service_fee: cat.service_fee ?? 220, total_seats: cat.total_seats })
