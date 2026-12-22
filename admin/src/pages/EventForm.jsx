@@ -873,30 +873,30 @@ export default function EventForm() {
             <div style={{ display:'grid', gap:'14px', paddingTop:'4px' }}>
               <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'12px' }}>
                 <Field label="Receiving Method *">
-                  <input className="input" name="direct_transfer_method" value={form.direct_transfer_method} onChange={handleChange} placeholder="e.g. Meezan Bank / SadaPay / JazzCash" />
+                  <input className="input" name="direct_transfer_method" value={form.direct_transfer_method} onChange={handleField} placeholder="e.g. Meezan Bank / SadaPay / JazzCash" />
                 </Field>
                 <Field label="Account Title *">
-                  <input className="input" name="direct_transfer_account_title" value={form.direct_transfer_account_title} onChange={handleChange} placeholder="e.g. Faisalabad Times" />
+                  <input className="input" name="direct_transfer_account_title" value={form.direct_transfer_account_title} onChange={handleField} placeholder="e.g. Faisalabad Times" />
                 </Field>
               </div>
               <Field label="Account Number / IBAN *">
-                <input className="input" name="direct_transfer_account_number" value={form.direct_transfer_account_number} onChange={handleChange} placeholder="e.g. PK12MEZN0001234567890123 or 0300-1234567" />
+                <input className="input" name="direct_transfer_account_number" value={form.direct_transfer_account_number} onChange={handleField} placeholder="e.g. PK12MEZN0001234567890123 or 0300-1234567" />
               </Field>
               <Field label="Extra Transfer Instructions (optional)">
-                <input className="input" name="direct_transfer_instructions" value={form.direct_transfer_instructions} onChange={handleChange} placeholder="e.g. Put your order reference in transfer remarks and upload screenshot." />
+                <input className="input" name="direct_transfer_instructions" value={form.direct_transfer_instructions} onChange={handleField} placeholder="e.g. Put your order reference in transfer remarks and upload screenshot." />
               </Field>
               <Field label="Seat Hold Timer (Minutes · 5 to 180)">
-                <input className="input" name="direct_transfer_hold_minutes" type="number" min="5" max="180" value={form.direct_transfer_hold_minutes} onChange={handleChange} placeholder="30" />
+                <input className="input" name="direct_transfer_hold_minutes" type="number" min="5" max="180" value={form.direct_transfer_hold_minutes} onChange={handleField} placeholder="30" />
               </Field>
             </div>
           )}
 
           <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'12px', marginTop:'16px', paddingTop:'16px', borderTop:'1px solid rgba(255,255,255,0.06)' }}>
             <Field label="Max Tickets Per Order (1–50)">
-              <input className="input" name="max_tickets_per_order" type="number" min="1" max="50" value={form.max_tickets_per_order} onChange={handleChange} placeholder="10" />
+              <input className="input" name="max_tickets_per_order" type="number" min="1" max="50" value={form.max_tickets_per_order} onChange={handleField} placeholder="10" />
             </Field>
             <Field label="Ticket Sales Close Time (Optional)">
-              <input className="input" name="sales_close_at" type="datetime-local" value={form.sales_close_at} onChange={handleChange} />
+              <input className="input" name="sales_close_at" type="datetime-local" value={form.sales_close_at} onChange={handleField} />
             </Field>
           </div>
         </Section>
