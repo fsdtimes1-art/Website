@@ -940,13 +940,14 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
           ? `${clientBase}/events/${purchase.event_id}/whatsapp?order=${purchase.id}&token=${purchase.access_token}`
           : '';
         await sendCorrectionRequestEmail({
-          buyerEmail:  purchase.buyer_email,
-          buyerName:   purchase.buyer_name,
-          eventName:   ev?.name || 'Faisalabad Times Event',
-          transferRef: purchase.transfer_ref || purchase.id.slice(-8).toUpperCase(),
-          reason:      trimmedReason,
+          buyerEmail:    purchase.buyer_email,
+          buyerName:     purchase.buyer_name,
+          eventName:     ev?.name || 'Faisalabad Times Event',
+          transferRef:   purchase.transfer_ref || purchase.id.slice(-8).toUpperCase(),
+          reason:        trimmedReason,
           returnUrl,
-          totalAmount: purchase.total_amount,
+          totalAmount:   purchase.total_amount,
+          holdExpiresAt: purchase.hold_expires_at || null,
         });
       } catch (mailErr) {
         console.warn('Correction email warning:', mailErr.message);
@@ -983,11 +984,12 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
       try {
         const { data: ev } = await supabase.from('events').select('name').eq('id', purchase.event_id).maybeSingle();
         await sendTransferRejectionEmail({
-          buyerEmail:  purchase.buyer_email,
-          buyerName:   purchase.buyer_name,
-          eventName:   ev?.name || 'Faisalabad Times Event',
-          transferRef: purchase.transfer_ref || purchase.id.slice(-8).toUpperCase(),
-          reason:      trimmedReason,
+          buyerEmail:    purchase.buyer_email,
+          buyerName:     purchase.buyer_name,
+          eventName:     ev?.name || 'Faisalabad Times Event',
+          transferRef:   purchase.transfer_ref || purchase.id.slice(-8).toUpperCase(),
+          reason:        trimmedReason,
+          bookingStatus: 'Not Verified (Seats Released)',
         });
       } catch (mailErr) {
         console.warn('Rejection email warning:', mailErr.message);

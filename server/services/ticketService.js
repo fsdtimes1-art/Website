@@ -82,7 +82,19 @@ async function generateTicketsAndSendEmails({
 
   if (sendEmail && buyerEmail) {
     try {
-      const pdfBuffer = await generateTicketPDF(tickets, event, category, { isPr });
+      const { data: purchaseRow } = await supabase
+        .from('purchases')
+        .select('id, transfer_ref, access_token')
+        .eq('id', purchaseId)
+        .maybeSingle();
+
+      const orderReference = purchaseRow?.transfer_ref || String(purchaseId).slice(-8).toUpperCase();
+      const clientBase = (process.env.CLIENT_URL || 'https://www.faisalabadtimes.co').replace(/\/$/, '');
+      const viewBookingUrl = purchaseRow?.access_token
+        ? `${clientBase}/events/${eventId}/whatsapp?order=${purchaseId}&token=${purchaseRow.access_token}`
+        : `${clientBase}/events/${eventId}/whatsapp`;
+
+      const pdfBuffer = await generateTicketPDF(tickets, event, category, { isPr, orderReference });
       await sendTicketEmail({
         buyerEmail,
         buyerName,
@@ -90,6 +102,8 @@ async function generateTicketsAndSendEmails({
         eventDate: event.date,
         eventVenue: event.venue,
         categoryName: category.name,
+        orderReference,
+        viewBookingUrl,
         isPr,
         tickets,
         pdfBuffer

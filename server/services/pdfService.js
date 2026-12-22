@@ -1,24 +1,41 @@
+const fs          = require('fs');
+const path        = require('path');
 const PDFDocument = require('pdfkit');
 const QRCode      = require('qrcode');
 const JSZip       = require('jszip');
 
+const LOGO_PATH = path.resolve(__dirname, '../assets/logo.png');
+const HAS_LOGO  = fs.existsSync(LOGO_PATH);
+
+function formatTicketDateParts(dateInput) {
+  const dt = new Date(dateInput);
+  if (Number.isNaN(dt.getTime())) {
+    return { day: 'TBA', date: 'To Be Announced', time: 'TBA' };
+  }
+  const day = dt.toLocaleDateString('en-PK', { timeZone: 'Asia/Karachi', weekday: 'long' });
+  const date = dt.toLocaleDateString('en-PK', { timeZone: 'Asia/Karachi', month: 'short', day: 'numeric', year: 'numeric' });
+  const time = dt.toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour: 'numeric', minute: '2-digit', hour12: true });
+  return { day, date, time };
+}
+
 /**
  * Generates a PDF buffer containing one page per ticket.
- * Each page has event info, buyer details, seat number, and a QR code.
+ * Clean horizontal admission pass with Midnight Circuit branding,
+ * black-on-white QR code, and print-friendly layout.
  *
  * @param {Array}  tickets  - array of ticket rows from DB
  * @param {Object} event    - event row
  * @param {Object} category - seat_category row
+ * @param {Object} options  - { isPr, orderReference }
  * @returns {Promise<Buffer>}
  */
 async function generateTicketPDF(tickets, event, category, options = {}) {
   const isPr = Boolean(options.isPr);
   return new Promise(async (resolve, reject) => {
     try {
-      // Ticket size: standard boarding-pass proportions
       const doc = new PDFDocument({
-        size:    [595, 280],
-        margins: { top: 0, bottom: 0, left: 0, right: 0 }
+        size:    [600, 290],
+        margins: { top: 0, bottom: 0, left: 0, right: 0 },
       });
 
       const chunks = [];
@@ -26,141 +43,191 @@ async function generateTicketPDF(tickets, event, category, options = {}) {
       doc.on('end',   ()    => resolve(Buffer.concat(chunks)));
       doc.on('error', reject);
 
+      const { day, date, time } = formatTicketDateParts(event?.date);
+      const timeRange = event?.end_time
+        ? `${time} – ${formatTicketDateParts(event.end_time).time}`
+        : time;
+      const seatLabel = (event?.has_assigned_seating || category?.has_assigned_seating)
+        ? 'SEAT NUMBER'
+        : 'PASS NUMBER';
+
       for (let i = 0; i < tickets.length; i++) {
         const ticket = tickets[i];
-
         if (i > 0) doc.addPage();
 
-        // Ticket background
-        doc.rect(0, 0, 595, 280).fill('#0a0a0a');
+        const orderRef = options.orderReference
+          || (ticket.purchase_id ? String(ticket.purchase_id).slice(-8).toUpperCase() : '—');
+        const priceText = isPr
+          ? 'PKR 0 (PR)'
+          : `PKR ${Number(category?.price || 0).toLocaleString()}`;
 
-        // Faisalabad Times accent bar
-        doc.rect(0, 0, 6, 280).fill('#29dcff');
+        // Outer white print-friendly pass surface
+        doc.rect(0, 0, 600, 290).fill('#ffffff');
 
-        // Top header band
-        doc.rect(6, 0, 589, 58).fill('#111111');
+        // Compact branded Midnight Circuit header
+        doc.rect(0, 0, 600, 52).fill('#070b13');
+        doc.rect(0, 0, 600, 3).fill('#29dcff');
 
-        // Company name
+        if (HAS_LOGO) {
+          try {
+            doc.image(LOGO_PATH, 20, 12, { width: 28, height: 28 });
+          } catch (_) {}
+        }
+
+        const brandX = HAS_LOGO ? 56 : 22;
         doc
           .fillColor('#29dcff')
           .font('Helvetica-Bold')
-          .fontSize(18)
-          .text('FAISALABAD TIMES', 22, 19);
-
-        // Confirmed badge (top right)
-        doc.roundedRect(418, 10, 160, 36, 4).fill('#29dcff');
+          .fontSize(13)
+          .text('FAISALABAD TIMES', brandX, 14, { width: 240, lineBreak: false });
         doc
-          .fillColor('#000000')
-          .font('Helvetica-Bold')
-          .fontSize(10)
-          .text('TICKET CONFIRMED', 426, 22);
-
-        // Event name
-        doc
-          .fillColor('#ffffff')
-          .font('Helvetica-Bold')
-          .fontSize(20)
-          .text(event.name, 22, 72, { width: 350 });
-
-        // Date and venue — MUST use toLocaleString (not toLocaleDateString)
-        // so hours are included. timeZone: 'Asia/Karachi' is required; without
-        // it Node.js renders the UTC time (e.g. 11:00am UTC instead of 4:00pm PKT).
-        const dateStr = new Date(event.date).toLocaleString('en-PK', {
-          timeZone: 'Asia/Karachi',
-          weekday:  'long',
-          year:     'numeric',
-          month:    'long',
-          day:      'numeric',
-          hour:     '2-digit',
-          minute:   '2-digit',
-          hour12:   true,
-        });
-
-        doc
-          .fillColor('#9ca3af')
+          .fillColor('#91a5bb')
           .font('Helvetica')
-          .fontSize(9.5);
+          .fontSize(7.5)
+          .text('OFFICIAL E-TICKET', brandX, 31, { width: 240, lineBreak: false });
 
-        doc.text(`  ${dateStr}`,  22, 128);
-        doc.text(`  ${event.venue}`, 22, 144);
+        // Status pill (right side of header)
+        const statusLabel = isPr ? 'PR / GUEST PASS' : 'CONFIRMED';
+        const statusBg    = isPr ? '#fffbeb' : '#ecfdf5';
+        const statusFg    = isPr ? '#b45309' : '#059669';
+        doc.roundedRect(466, 15, 114, 22, 11).fill(statusBg);
+        doc
+          .fillColor(statusFg)
+          .font('Helvetica-Bold')
+          .fontSize(8)
+          .text(`Status: ${statusLabel}`, 466, 22, { width: 114, align: 'center' });
 
-        // Ticket detail boxes
-        const boxY  = 170;
-        const boxes = [
-          { label: 'PASSENGER',  value: ticket.buyer_name },
-          { label: 'CATEGORY',   value: category.name },
-          { label: 'SEAT NO.',   value: ticket.seat_number },
-          { label: 'PRICE',      value: isPr ? 'PKR 0 (PR)' : `PKR ${Number(category.price).toLocaleString()}` }
-        ];
+        // ── Left Event & Attendee Information ──────────────────
+        const leftX = 22;
+        const leftW = 376;
 
-        boxes.forEach((box, idx) => {
-          const x = 22 + idx * 103;
+        // Event Name (most prominent text after brand identity)
+        doc
+          .fillColor('#070b13')
+          .font('Helvetica-Bold')
+          .fontSize(17.5)
+          .text(String(event?.name || 'Faisalabad Times Event'), leftX, 66, {
+            width: leftW,
+            height: 44,
+            ellipsis: true,
+            lineGap: 1.5,
+          });
 
-          // Box background
-          doc.rect(x, boxY, 97, 54).fill('#1a1a1a');
+        // Date, Time & Venue
+        doc
+          .fillColor('#334155')
+          .font('Helvetica-Bold')
+          .fontSize(9.5)
+          .text(`${day}, ${date} · ${timeRange}`, leftX, 113, { width: leftW, ellipsis: true });
+        doc
+          .fillColor('#64748b')
+          .font('Helvetica')
+          .fontSize(9)
+          .text(String(event?.venue || 'Venue To Be Announced'), leftX, 128, { width: leftW, ellipsis: true });
 
-          // Label
+        // Subtle rule
+        doc.moveTo(leftX, 147).lineTo(398, 147).strokeColor('#e2e8f0').lineWidth(0.75).stroke();
+
+        // Structured 2-row metadata grid (no heavy boxes)
+        const drawField = (label, value, x, y, w) => {
           doc
-            .fillColor('#29dcff')
+            .fillColor('#64748b')
             .font('Helvetica-Bold')
             .fontSize(7)
-            .text(box.label, x + 8, boxY + 8);
-
-          // Value
+            .text(label, x, y, { width: w, lineBreak: false });
           doc
-            .fillColor('#ffffff')
+            .fillColor('#070b13')
             .font('Helvetica-Bold')
-            .fontSize(11)
-            .text(box.value, x + 8, boxY + 22, { width: 82 });
-        });
+            .fontSize(10.5)
+            .text(String(value || '—'), x, y + 11, { width: w, height: 16, ellipsis: true });
+        };
 
-        // Divider before QR section
+        drawField('TICKET HOLDER', ticket.buyer_name || 'Guest', leftX, 158, 210);
+        drawField('TICKET TYPE',   category?.name || 'General',  244,   158, 154);
+
+        drawField(seatLabel,           ticket.seat_number || '—', leftX, 198, 122);
+        drawField('TICKET PRICE',      priceText,                 154,   198, 114);
+        drawField('BOOKING REFERENCE', orderRef,                  278,   198, 120);
+
+        // Discreet Footer
+        doc.moveTo(leftX, 240).lineTo(398, 240).strokeColor('#e2e8f0').lineWidth(0.75).stroke();
         doc
-          .moveTo(444, 62)
-          .lineTo(444, 262)
-          .strokeColor('#2a2a2a')
+          .fillColor('#64748b')
+          .font('Helvetica-Bold')
+          .fontSize(7.5)
+          .text('Issued via Faisalabad Times', leftX, 249, { width: 260, lineBreak: false });
+        doc
+          .fillColor('#64748b')
+          .font('Helvetica')
+          .fontSize(7.2)
+          .text('Keep this ticket accessible on your phone or bring a printed copy. Do not share your QR code with others.', leftX, 260, {
+            width: 300,
+            lineGap: 1,
+          });
+        doc
+          .fillColor('#94a3b8')
+          .font('Helvetica')
+          .fontSize(6.5)
+          .text(`ID: ${String(ticket.id || '').slice(0, 8).toUpperCase()}`, 328, 269, { width: 70, align: 'right' });
+
+        // ── Subtle Perforated Divider ───────────────────────────
+        doc.save();
+        doc
+          .moveTo(416, 56)
+          .lineTo(416, 286)
+          .dash(4, { space: 4 })
+          .strokeColor('#cbd5e1')
           .lineWidth(1)
           .stroke();
+        doc.restore();
 
-        // QR code
+        // Perforation notches
+        doc.circle(416, 52, 5).fill('#f1f5f9');
+        doc.circle(416, 290, 5).fill('#f1f5f9');
+
+        // ── Right QR Code Stub ──────────────────────────────────
+        const stubX = 432;
+        const stubW = 148;
+
+        doc
+          .fillColor('#070b13')
+          .font('Helvetica-Bold')
+          .fontSize(8.5)
+          .text('SCAN FOR ENTRY', stubX, 66, { width: stubW, align: 'center' });
+
         const qrDataUrl = await QRCode.toDataURL(ticket.qr_code, {
-          width:  140,
-          margin: 1,
+          width:  240,
+          margin: 2,
           color: {
-            dark:  '#ffffff',
-            light: '#0a0a0a'
-          }
+            dark:  '#000000',
+            light: '#ffffff',
+          },
         });
-
-        // Strip data URL prefix to get raw base64
         const qrBase64 = qrDataUrl.replace(/^data:image\/png;base64,/, '');
         const qrBuffer = Buffer.from(qrBase64, 'base64');
 
-        doc.image(qrBuffer, 452, 66, { width: 124, height: 124 });
+        // White QR frame with clear border
+        doc.roundedRect(444, 82, 124, 124, 6).fillAndStroke('#ffffff', '#cbd5e1');
+        doc.image(qrBuffer, 449, 87, { width: 114, height: 114 });
 
-        // Scan label under QR
         doc
-          .fillColor('#6b7280')
+          .fillColor('#475569')
           .font('Helvetica')
-          .fontSize(7)
-          .text('SCAN AT ENTRY', 452, 196, { width: 124, align: 'center' });
+          .fontSize(7.5)
+          .text('Present this QR code at the venue entrance.', stubX, 214, { width: stubW, align: 'center' });
+        doc
+          .fillColor('#64748b')
+          .font('Helvetica-Bold')
+          .fontSize(7.5)
+          .text('Valid for one admission only.', stubX, 234, { width: stubW, align: 'center' });
 
-        // Ticket index for multiple tickets
         if (tickets.length > 1) {
           doc
-            .fillColor('#29dcff')
+            .fillColor('#108fb5')
             .font('Helvetica-Bold')
             .fontSize(8)
-            .text(`${i + 1} of ${tickets.length}`, 452, 212, { width: 124, align: 'center' });
+            .text(`Ticket ${i + 1} of ${tickets.length}`, stubX, 256, { width: stubW, align: 'center' });
         }
-
-        // Ticket ID footer
-        doc
-          .fillColor('#374151')
-          .font('Helvetica')
-          .fontSize(7)
-          .text(`Ticket ID: ${ticket.id}`, 22, 248)
-          .text(`Order:     ${ticket.purchase_id}`, 22, 258);
       }
 
       doc.end();

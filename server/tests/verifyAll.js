@@ -374,8 +374,8 @@ async function run() {
     });
     assert.strictEqual(notifyWaitRes.status, 200);
     assert.strictEqual(notifyWaitRes.data.notified, 1);
-    assert.ok(getCapturedEmails().some((e) => e.to === 'fan@example.com' && e.subject.includes('Tickets Available')));
-    assert.ok(getCapturedEmails().some((e) => e.to === 'ali@example.com' && e.subject.includes('Payment Proof Update')));
+    assert.ok(getCapturedEmails().some((e) => e.to === 'fan@example.com' && e.subject.toLowerCase().includes('tickets available')));
+    assert.ok(getCapturedEmails().some((e) => e.to === 'ali@example.com' && e.subject.includes('Update your payment proof')));
     pass('Promo codes, PR tickets (PKR 0), edit attendee name, waitlist + notify & correction email');
 
     // 14. Promo refund on rejection & per-event hold timer
