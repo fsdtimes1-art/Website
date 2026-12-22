@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Helmet } from 'react-helmet-async'
-import { getEvents } from '../lib/api'
+import { getEvents, getEventSlug } from '../lib/api'
 
 const REVIEW_EVENTS = [
   { id: 'review-afterglow', is_review_fixture: true, name: 'Afterglow: Live Under the Sky', image_url: 'https://images.unsplash.com/photo-1501386761578-eac5c94b800a?auto=format&fit=crop&w=1400&q=88', date: '2026-09-20T20:00:00+05:00', venue: 'Faisalabad Arts Council', seat_categories: [{ id: 'review-vip', name: 'VIP', price: 3500, total_seats: 100, sold_seats: 42 }] },
@@ -60,7 +60,7 @@ function EventTicketCard({ event, index, now }) {
   const isClickable = !past && !soldOut
   const badge   = past ? 'Ended' : soldOut ? 'Sold out' : almostGone ? 'Almost gone' : 'Live'
   const Wrapper = isClickable ? Link : 'article'
-  const props   = isClickable ? { to: `/events/${event.id}/whatsapp`, state: isReview ? { reviewEvent: event } : undefined } : {}
+  const props   = isClickable ? { to: `/events/${getEventSlug(event)}`, state: isReview ? { reviewEvent: event } : undefined } : {}
 
   return <Wrapper {...props} className={`pp-event-card ${!isClickable ? 'is-sold' : ''} ${past ? 'is-past' : ''}`}>
     {event.image_url ? <img src={event.image_url} alt={event.name} loading="lazy" /> : <div className="pp-image-fallback" />}
@@ -120,7 +120,7 @@ export default function Events() {
     </Helmet>
     <style>{pulsePassEventsCss}</style>
     <section className="pp-events-hero"><div className="container pp-hero-layout"><div className="pp-heading"><p><i /> Faisalabad live desk</p><h1>Find your next <em>live moment.</em></h1><span>Concerts, comedy, maker rooms, and city gatherings now in one clearer ticket desk.</span></div>
-      {featured && <Link to={`/events/${featured.id}/whatsapp`} className="pp-feature-card" state={featured.is_review_fixture ? { reviewEvent: featured } : undefined}>{featured.image_url ? <img src={featured.image_url} alt={featured.name} /> : <div className="pp-image-fallback" />}<div className="pp-feature-wash" /><span className="pp-feature-rule" /><span className="pp-feature-badge"><i /> Featured</span><div className="pp-feature-caption"><p>Featured this week</p><h2>{featured.name}</h2><span>&#9711; {featuredDate.day}{featuredDate.time && ` · ${featuredDate.time}`}</span><strong className="pp-feature-cta">Get Tickets →</strong></div></Link>}
+      {featured && <Link to={`/events/${getEventSlug(featured)}`} className="pp-feature-card" state={featured.is_review_fixture ? { reviewEvent: featured } : undefined}>{featured.image_url ? <img src={featured.image_url} alt={featured.name} /> : <div className="pp-image-fallback" />}<div className="pp-feature-wash" /><span className="pp-feature-rule" /><span className="pp-feature-badge"><i /> Featured</span><div className="pp-feature-caption"><p>Featured this week</p><h2>{featured.name}</h2><span>&#9711; {featuredDate.day}{featuredDate.time && ` · ${featuredDate.time}`}</span><strong className="pp-feature-cta">Get Tickets →</strong></div></Link>}
     </div></section>
 
     <section className="container pp-events-shell"><div className="pp-events-rail"><span className="pp-rail-serial">FSD // EVENTS</span><div className="pp-rail-header"><div><p><i /> What&apos;s on</p><h2>Events</h2></div><span>Choose an event to view ticket options.</span></div>

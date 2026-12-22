@@ -90,9 +90,10 @@ async function generateTicketsAndSendEmails({
 
       const orderReference = purchaseRow?.transfer_ref || String(purchaseId).slice(-8).toUpperCase();
       const clientBase = (process.env.CLIENT_URL || 'https://www.faisalabadtimes.co').replace(/\/$/, '');
+      const eventSlug = String(event?.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || eventId;
       const viewBookingUrl = purchaseRow?.access_token
-        ? `${clientBase}/events/${eventId}/whatsapp?order=${purchaseId}&token=${purchaseRow.access_token}`
-        : `${clientBase}/events/${eventId}/whatsapp`;
+        ? `${clientBase}/events/${eventSlug}?order=${purchaseId}&token=${purchaseRow.access_token}`
+        : `${clientBase}/events/${eventSlug}`;
 
       const pdfBuffer = await generateTicketPDF(tickets, event, category, { isPr, orderReference });
       await sendTicketEmail({

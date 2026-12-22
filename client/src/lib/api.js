@@ -30,6 +30,18 @@ async function request(path, options = {}) {
 // EVENTS
 // ============================================================
 
+// Build clean URL slug for an event
+export function getEventSlug(ev) {
+  if (!ev) return ''
+  if (ev.slug) return ev.slug
+  const s = String(ev.name || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  return s || ev.id
+}
+
 // Get all active events (with seat categories)
 export async function getEvents() {
   return request('/events')

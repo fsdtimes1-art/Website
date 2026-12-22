@@ -936,8 +936,9 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
       try {
         const { data: ev } = await supabase.from('events').select('name').eq('id', purchase.event_id).maybeSingle();
         const clientBase = (process.env.CLIENT_URL || 'http://localhost:5173').replace(/\/$/, '');
+        const evSlug = String(ev?.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || purchase.event_id;
         const returnUrl = purchase.access_token
-          ? `${clientBase}/events/${purchase.event_id}/whatsapp?order=${purchase.id}&token=${purchase.access_token}`
+          ? `${clientBase}/events/${evSlug}?order=${purchase.id}&token=${purchase.access_token}`
           : '';
         await sendCorrectionRequestEmail({
           buyerEmail:    purchase.buyer_email,

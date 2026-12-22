@@ -9,6 +9,7 @@ import {
   claimFreeOrder,
   createWhatsappOrder,
   getEvent,
+  getEventSlug,
   getOrderTotal,
   getOrderTotals,
   getPrivateOrder,
@@ -101,10 +102,19 @@ export default function EventDetailWhatsApp() {
 
   useEffect(() => {
     if (reviewEvent) { setEvent(reviewEvent); setLoading(false); return }
-    getEvent(id).then(setEvent).catch(err => setError(err.message)).finally(() => setLoading(false))
+    getEvent(id).then((ev) => {
+      setEvent(ev)
+      const cleanSlug = getEventSlug(ev)
+      if (cleanSlug && !searchParams.get('order') && !searchParams.get('token')) {
+        const cleanPath = `/events/${cleanSlug}`
+        if (window.location.pathname !== cleanPath) {
+          window.history.replaceState({}, '', cleanPath)
+        }
+      }
+    }).catch(err => setError(err.message)).finally(() => setLoading(false))
   }, [id, reviewEvent])
 
-  // Load private order if ?order=...&token=... is in URL
+  // Load private order if ?order=...&token=... is in URL, then strip token from address bar
   useEffect(() => {
     const qOrder = searchParams.get('order')
     const qToken = searchParams.get('token')
@@ -115,9 +125,11 @@ export default function EventDetailWhatsApp() {
           ...data,
           accessToken: qToken,
         })
+        const cleanSlug = event ? getEventSlug(event) : id
+        window.history.replaceState({}, '', `/events/${cleanSlug}`)
       })
       .catch(err => setFormError(err.message))
-  }, [searchParams])
+  }, [searchParams, event, id])
 
   // Hold countdown timer
   useEffect(() => {
@@ -510,7 +522,7 @@ export default function EventDetailWhatsApp() {
           {/* Private return link */}
           <div style={{ background: '#10243a', borderRadius: '8px', padding: '10px', fontSize: '11px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
             <span style={{ color: '#b8d5e6' }}>Save your private return link before switching apps:</span>
-            <button type="button" onClick={() => copyValue('link', `${window.location.origin}/events/${id}/whatsapp?order=${transferOrder.purchaseId}&token=${transferOrder.accessToken}`)} style={{ background: '#050b14', border: '1px solid #416783', color: '#fff', borderRadius: '6px', padding: '5px 8px', fontSize: '10px', cursor: 'pointer', flexShrink: 0 }}>
+            <button type="button" onClick={() => copyValue('link', `${window.location.origin}/events/${getEventSlug(event) || id}?order=${transferOrder.purchaseId}&token=${transferOrder.accessToken}`)} style={{ background: '#050b14', border: '1px solid #416783', color: '#fff', borderRadius: '6px', padding: '5px 8px', fontSize: '10px', cursor: 'pointer', flexShrink: 0 }}>
               {copiedField === 'link' ? '✓ Link Copied' : 'Copy Link'}
             </button>
           </div>

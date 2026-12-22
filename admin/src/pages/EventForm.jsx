@@ -466,7 +466,8 @@ export default function EventForm() {
       setSuccess(true)
       if (openPreview && saved?.id) {
         const clientOrigin = import.meta.env.VITE_CLIENT_URL || 'http://localhost:5173'
-        window.open(`${clientOrigin}/events/${saved.id}/whatsapp`, '_blank', 'noopener,noreferrer')
+        const previewSlug = String(saved.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || saved.id
+        window.open(`${clientOrigin}/events/${previewSlug}`, '_blank', 'noopener,noreferrer')
       }
       setTimeout(() => navigate('/events'), 1200)
     } catch (err) {

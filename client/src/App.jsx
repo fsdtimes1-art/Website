@@ -35,7 +35,7 @@ export default function App() {
           <Route path="/"                  element={<Home />} />
           <Route path="/how-it-works"      element={<HowItWorks />} />
           <Route path="/events"            element={<Events />} />
-          <Route path="/events/:id"          element={<EventDetail />} />
+          <Route path="/events/:id"          element={<EventDetailWhatsApp />} />
           <Route path="/events/:id/whatsapp" element={<EventDetailWhatsApp />} />
           <Route path="/payment-success"   element={<PaymentSuccess />} />
           <Route path="/portfolio"         element={<Portfolio />} />

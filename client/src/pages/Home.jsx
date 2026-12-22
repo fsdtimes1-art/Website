@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Helmet } from 'react-helmet-async'
-import { getEvents, getPortfolio } from '../lib/api'
+import { getEvents, getPortfolio, getEventSlug } from '../lib/api'
 
 const SERVICES = [
   { number: '01', eyebrow: 'Media & reach', title: 'Event promotion', text: 'Campaigns, social reach, and launch material built to put your event in front of the right crowd.', tags: ['Campaign direction', 'Paid reach', 'Content rollout'] },
@@ -104,7 +104,7 @@ export default function Home() {
         </div>
 
         {loadingEvents ? <div className="mc-event-placeholder"><span className="mc-spinner" />Loading current events</div> : featured ? <div className="mc-event-carousel" role="region" aria-roledescription="carousel" aria-label="Current live events" onMouseEnter={() => setIsEventCarouselPaused(true)} onMouseLeave={() => setIsEventCarouselPaused(false)}>
-          <Link key={featured.id} className="mc-feature-event" to={`/events/${featured.id}/whatsapp`} state={featured.is_review_fixture ? { reviewEvent: featured } : undefined} aria-label={`View tickets for ${featured.name}`}>
+          <Link key={featured.id} className="mc-feature-event" to={`/events/${getEventSlug(featured)}`} state={featured.is_review_fixture ? { reviewEvent: featured } : undefined} aria-label={`View tickets for ${featured.name}`}>
             {featured.image_url ? <img src={featured.image_url} alt={featured.name} /> : <div className="mc-feature-image" />}
             <div className="mc-feature-overlay" />
             <div className="mc-feature-badge"><i /> Live listing</div>

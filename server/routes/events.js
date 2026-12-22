@@ -5,6 +5,14 @@ const { createRateLimiter } = require('../lib/rateLimit');
 
 const waitlistLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 10, message: 'Too many waitlist requests. Please try again later.' });
 
+function slugifyEventName(name) {
+  return String(name || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
 function sanitizePublicEvent(ev) {
   if (!ev) return ev;
   const configured = Boolean(
@@ -18,6 +26,7 @@ function sanitizePublicEvent(ev) {
     : ev.seat_categories;
   return {
     ...ev,
+    slug:                           ev.slug || slugifyEventName(ev.name) || ev.id,
     seat_categories:                sortedCats,
     whatsapp_enabled:               ev.whatsapp_enabled !== false,
     direct_transfer_enabled:        configured,
@@ -47,23 +56,44 @@ router.get('/', async (req, res) => {
   }
 });
 
-// GET /api/events/:id — single active event with seat categories
+// GET /api/events/:id — single active event by UUID or slug with seat categories
 router.get('/:id', async (req, res) => {
   try {
-    const { data, error } = await supabase
+    const param = String(req.params.id || '').trim();
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(param);
+
+    if (isUuid) {
+      const { data, error } = await supabase
+        .from('events')
+        .select(`
+          *,
+          seat_categories (*)
+        `)
+        .eq('id', param)
+        .eq('is_active', true)
+        .single();
+
+      if (error || !data) return res.status(404).json({ error: 'Event not found' });
+      return res.json(sanitizePublicEvent(data));
+    }
+
+    const { data: allActive, error } = await supabase
       .from('events')
       .select(`
         *,
         seat_categories (*)
       `)
-      .eq('id', req.params.id)
       .eq('is_active', true)
-      .single();
+      .order('date', { ascending: true });
 
     if (error) throw error;
-    if (!data) return res.status(404).json({ error: 'Event not found' });
+    const normParam = slugifyEventName(param);
+    const matched = (allActive || []).find(
+      (ev) => ev.id === param || ev.slug === param || slugifyEventName(ev.name) === normParam
+    );
+    if (!matched) return res.status(404).json({ error: 'Event not found' });
 
-    res.json(sanitizePublicEvent(data));
+    res.json(sanitizePublicEvent(matched));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

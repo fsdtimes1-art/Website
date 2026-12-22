@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom'
+import { getEventSlug } from '../lib/api'
 
 export default function EventCard({ event }) {
   const {
@@ -36,7 +37,7 @@ export default function EventCard({ event }) {
   })
 
   const CardWrapper  = soldOut ? 'div' : Link
-  const wrapperProps = soldOut ? {} : { to: `/events/${id}/whatsapp` }
+  const wrapperProps = soldOut ? {} : { to: `/events/${getEventSlug(event)}` }
 
   return (
     <CardWrapper {...wrapperProps} className="card-dark" style={{ display: 'flex', flexDirection: 'column', textDecoration: 'none', cursor: soldOut ? 'default' : 'pointer' }}>
