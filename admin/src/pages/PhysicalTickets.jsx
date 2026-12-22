@@ -12,6 +12,7 @@ import {
   getPhysicalBatches,
   getPhysicalBatchPdfUrl,
   deletePhysicalBatch,
+  updatePhysicalBatch,
   createPhysicalBatch,
   getPhysicalTickets,
   activateSerialRange,
@@ -120,9 +121,10 @@ function Toast({ msg, type, onClose }) {
 // ═══════════════════════════════════════════════════════════════
 // TAB 1 — OVERVIEW
 // ═══════════════════════════════════════════════════════════════
-function OverviewTab({ stats, batches, loadingStats, loadingBatches, onDownloadPdf, onDeleteBatch, events }) {
+function OverviewTab({ stats, batches, loadingStats, loadingBatches, onDownloadPdf, onDeleteBatch, onUpdateBatch, events }) {
   const [downloadingId, setDownloadingId] = useState(null)
   const [deletingId,    setDeletingId]    = useState(null)
+  const [updatingId,    setUpdatingId]    = useState(null)
   const [filterEventId, setFilterEventId] = useState('')
   const [readyPdfs, setReadyPdfs]         = useState({}) // { [batchId]: { blobUrl, filename } }
 
@@ -197,6 +199,57 @@ function OverviewTab({ stats, batches, loadingStats, loadingBatches, onDownloadP
         </select>
       </div>
 
+      {/* Distributor / Consignment Reconciliation Summary */}
+      {(() => {
+        const bySeller = {}
+        filteredBatches.forEach(b => {
+          const seller = (b.assigned_to || '').trim()
+          if (!seller) return
+          if (!bySeller[seller]) {
+            bySeller[seller] = { seller, issued: 0, active: 0, inactive: 0, voided: 0, scanned: 0, expectedCash: 0 }
+          }
+          const c = b.ticketCounts || {}
+          const active = c.active || 0
+          const price = (b.batch_tag && b.batch_tag !== 'paid') ? 0 : Number(b.seat_categories?.price || 0)
+          bySeller[seller].issued += Number(b.quantity || 0)
+          bySeller[seller].active += active
+          bySeller[seller].inactive += (c.inactive || 0)
+          bySeller[seller].voided += (c.void || 0)
+          bySeller[seller].scanned += (c.scanned || 0)
+          bySeller[seller].expectedCash += active * price
+        })
+        const rows = Object.values(bySeller)
+        if (rows.length === 0) return null
+        return (
+          <div style={{ ...S.card, padding: '16px 20px', marginBottom: '20px' }}>
+            <p style={{ ...S.label, marginBottom: '10px', color: 'var(--gold)' }}>
+              👤 Distributor / Seller Reconciliation ({rows.length})
+            </p>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '10px' }}>
+              {rows.map(r => (
+                <div key={r.seller} style={{
+                  background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.06)',
+                  borderRadius: '10px', padding: '12px 14px',
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                    <strong style={{ color: 'var(--white)', fontSize: '13px' }}>{r.seller}</strong>
+                    <span style={{ color: 'var(--gold)', fontSize: '12px', fontWeight: 700 }}>
+                      PKR {r.expectedCash.toLocaleString()}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '11px', color: 'var(--gray-mid)', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                    <span>Issued: {r.issued}</span>
+                    <span style={{ color: '#4ade80' }}>Active: {r.active}</span>
+                    <span>Returned/Inactive: {r.inactive}</span>
+                    <span>Scanned: {r.scanned}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )
+      })()}
+
       {/* Batch cards */}
       {loadingBatches ? (
         <div style={{ display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
@@ -215,14 +268,62 @@ function OverviewTab({ stats, batches, loadingStats, loadingBatches, onDownloadP
             <div key={b.id} style={{ ...S.card, padding: '20px 24px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px' }}>
                 <div>
-                  <p style={{ fontFamily: 'var(--font-display)', fontSize: '18px', letterSpacing: '2px', color: 'var(--gold)' }}>
-                    {b.batch_ref}
-                  </p>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <p style={{ fontFamily: 'var(--font-display)', fontSize: '18px', letterSpacing: '2px', color: 'var(--gold)' }}>
+                      {b.batch_ref}
+                    </p>
+                    <select
+                      aria-label="Whole batch type"
+                      value={b.batch_tag || 'paid'}
+                      disabled={updatingId === b.id}
+                      onChange={async (e) => {
+                        setUpdatingId(b.id)
+                        try { await onUpdateBatch(b.id, { batchTag: e.target.value }) }
+                        finally { setUpdatingId(null) }
+                      }}
+                      style={{
+                        background: (b.batch_tag && b.batch_tag !== 'paid') ? 'rgba(41,220,255,0.14)' : 'var(--black-3)',
+                        border: (b.batch_tag && b.batch_tag !== 'paid') ? '1px solid rgba(41,220,255,0.4)' : '1px solid rgba(255,255,255,0.12)',
+                        color: (b.batch_tag && b.batch_tag !== 'paid') ? '#a9f4ff' : 'var(--gray-light)',
+                        fontSize: '11px', fontWeight: '700', padding: '3px 8px', borderRadius: '6px', cursor: 'pointer',
+                      }}
+                    >
+                      <option value="paid">💵 Paid Batch</option>
+                      <option value="pr">📣 PR Batch</option>
+                      <option value="complimentary">🎁 Complimentary</option>
+                      <option value="sponsor">🤝 Sponsor</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={updatingId === b.id}
+                      onClick={async () => {
+                        const name = window.prompt('Distributor / Seller Name for this whole batch (leave blank to clear):', b.assigned_to || '')
+                        if (name === null) return
+                        setUpdatingId(b.id)
+                        try { await onUpdateBatch(b.id, { assignedTo: name }) }
+                        finally { setUpdatingId(null) }
+                      }}
+                      style={{
+                        background: b.assigned_to ? 'rgba(245,158,11,0.12)' : 'transparent',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        color: b.assigned_to ? 'var(--gold)' : 'var(--gray-mid)',
+                        fontSize: '11px', padding: '3px 8px', borderRadius: '6px', cursor: 'pointer',
+                      }}
+                      title="Assign or edit distributor / seller name for this batch"
+                    >
+                      👤 {b.assigned_to || 'Assign Seller'}
+                    </button>
+                  </div>
                   <p style={{ color: 'var(--white)', fontSize: '14px', fontWeight: '500', marginTop: '4px' }}>
                     {b.events?.name}
                   </p>
                   <p style={{ color: 'var(--gray-mid)', fontSize: '12px', marginTop: '2px' }}>
                     {b.seat_categories?.name} · Serials {b.start_serial} – {b.end_serial} · {b.quantity} tickets
+                    {b.printCount > 0 && (
+                      <span style={{ color: 'var(--gold)', marginLeft: '8px' }}>
+                        · 🖨️ Printed {b.printCount}× (last by {b.lastPrintedBy || 'admin'})
+                      </span>
+                    )}
                   </p>
                 </div>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -290,7 +391,7 @@ function GeneratorTab({ events, onCreated, onToast }) {
   const [form, setForm] = useState({
     eventId: '', categoryId: '', quantity: 50, startSerial: 1,
     qrX: 76, qrY: 15, qrSize: 24, ticketW: 180, ticketH: 70,
-    serialAlign: 'below',
+    serialAlign: 'below', batchTag: 'paid', assignedTo: '',
   })
   const [template,   setTemplate]   = useState(null)  // File object
   const [submitting, setSubmitting] = useState(false)
@@ -325,6 +426,8 @@ function GeneratorTab({ events, onCreated, onToast }) {
       fd.append('ticketW',     String(form.ticketW))
       fd.append('ticketH',     String(form.ticketH))
       fd.append('serialAlign', form.serialAlign)
+      fd.append('batchTag',    form.batchTag || 'paid')
+      fd.append('assignedTo',  form.assignedTo || '')
       if (template) fd.append('template', template)
 
       const data = await createPhysicalBatch(fd)
@@ -399,6 +502,33 @@ function GeneratorTab({ events, onCreated, onToast }) {
                 className="input"
                 value={form.startSerial}
                 onChange={e => setField('startSerial', parseInt(e.target.value, 10) || 1)}
+              />
+            </div>
+          </div>
+
+          {/* Batch Type + Distributor */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+            <div>
+              <label style={S.label}>Batch Type</label>
+              <select
+                className="input"
+                value={form.batchTag}
+                onChange={e => setField('batchTag', e.target.value)}
+              >
+                <option value="paid">💵 Paid Batch (Standard)</option>
+                <option value="pr">📣 PR Batch</option>
+                <option value="complimentary">🎁 Complimentary</option>
+                <option value="sponsor">🤝 Sponsor</option>
+              </select>
+            </div>
+            <div>
+              <label style={S.label}>Distributor / Seller (Optional)</label>
+              <input
+                type="text"
+                className="input"
+                placeholder="e.g. Kavo, Counter 1"
+                value={form.assignedTo}
+                onChange={e => setField('assignedTo', e.target.value)}
               />
             </div>
           </div>
@@ -632,6 +762,7 @@ function ActivationTab({ batches, onToast, onRefresh }) {
   const [selectedIds,   setSelectedIds]   = useState([])
   const [bulkEventId,   setBulkEventId]   = useState('')
   const [forceLimit,    setForceLimit]    = useState(true)
+  const [assignedTo,    setAssignedTo]    = useState('')
 
   const batchEvents = Array.from(
     new Map(
@@ -671,7 +802,7 @@ function ActivationTab({ batches, onToast, onRefresh }) {
     try {
       const payload = voidMode
         ? { batchId, fromSerial: from, toSerial: to }
-        : { batchId, fromSerial: from, toSerial: to, force: forceLimit }
+        : { batchId, fromSerial: from, toSerial: to, force: forceLimit, assignedTo: assignedTo.trim() }
       const result = voidMode
         ? await voidSerialRange(payload)
         : await activateSerialRange(payload)
@@ -997,6 +1128,19 @@ function ActivationTab({ batches, onToast, onRefresh }) {
             </div>
           </div>
 
+          {!voidMode && (
+            <div>
+              <label style={S.label}>Distributor / Seller Name (Optional)</label>
+              <input
+                type="text"
+                className="input"
+                placeholder="e.g. Kavo (Serials 1–50)"
+                value={assignedTo}
+                onChange={e => setAssignedTo(e.target.value)}
+              />
+            </div>
+          )}
+
           {fromSerial && toSerial && !isNaN(parseInt(fromSerial)) && !isNaN(parseInt(toSerial)) && (
             <p style={{ color: 'var(--gray-mid)', fontSize: '12px' }}>
               {Math.max(0, parseInt(toSerial) - parseInt(fromSerial) + 1)} ticket(s) selected
@@ -1286,6 +1430,15 @@ export default function PhysicalTickets() {
           loadingBatches={loadingBatches}
           onDownloadPdf={getPhysicalBatchPdfUrl}
           onDeleteBatch={handleDeleteBatch}
+          onUpdateBatch={async (batchId, payload) => {
+            try {
+              await updatePhysicalBatch(batchId, payload)
+              await fetchData()
+              showToast('Batch updated!', 'success')
+            } catch (err) {
+              showToast(err.message, 'error')
+            }
+          }}
         />
       )}
 

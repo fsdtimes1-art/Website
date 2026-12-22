@@ -20,7 +20,8 @@ async function generateTicketsAndSendEmails({
   buyerPhone,
   totalAmount,
   ticketNames,
-  sendEmail = true
+  sendEmail = true,
+  isPr = false,
 }) {
   // ── Fetch event and category ────────────────────────────────
   const { data: category, error: catError } = await supabase
@@ -35,55 +36,78 @@ async function generateTicketsAndSendEmails({
 
   const event = category.events;
 
-  // ── Work out next seat number ───────────────────────────────
-  // Count existing tickets for this category to get starting number
-  const { count } = await supabase
+  // ── Idempotency guard: if tickets already minted for this purchase, reuse them ──
+  const { data: existingTickets } = await supabase
     .from('tickets')
-    .select('id', { count: 'exact', head: true })
-    .eq('seat_category_id', categoryId);
+    .select('*')
+    .eq('purchase_id', purchaseId)
+    .order('seat_number', { ascending: true });
 
-  const prefix  = category.name.toUpperCase().replace(/\s+/g, '').substring(0, 4);
-  let   nextNum = (count || 0) + 1;
+  let tickets = existingTickets && existingTickets.length > 0 ? existingTickets : null;
 
-  // ── Create ticket rows ──────────────────────────────────────
-  const ticketRows = [];
+  if (!tickets) {
+    // ── Work out next seat number ─────────────────────────────
+    const { count } = await supabase
+      .from('tickets')
+      .select('id', { count: 'exact', head: true })
+      .eq('seat_category_id', categoryId);
 
-  for (let i = 0; i < quantity; i++) {
-    ticketRows.push({
-      purchase_id:      purchaseId,
-      event_id:         eventId,
-      seat_category_id: categoryId,
-      seat_number:      `${prefix}-${String(nextNum + i).padStart(3, '0')}`,
-      buyer_name:       (ticketNames && ticketNames[i] && ticketNames[i].trim()) || buyerName,
-      buyer_email:      buyerEmail,
-      buyer_phone:      buyerPhone || null,
-      qr_code:          uuidv4()   // unique token stored in DB and embedded in QR
-    });
+    const prefix  = category.name.toUpperCase().replace(/\s+/g, '').substring(0, 4);
+    let   nextNum = (count || 0) + 1;
+
+    // ── Create ticket rows ────────────────────────────────────
+    const ticketRows = [];
+
+    for (let i = 0; i < quantity; i++) {
+      ticketRows.push({
+        purchase_id:      purchaseId,
+        event_id:         eventId,
+        seat_category_id: categoryId,
+        seat_number:      `${prefix}-${String(nextNum + i).padStart(3, '0')}`,
+        buyer_name:       (ticketNames && ticketNames[i] && ticketNames[i].trim()) || buyerName,
+        buyer_email:      buyerEmail,
+        buyer_phone:      buyerPhone || null,
+        qr_code:          uuidv4()
+      });
+    }
+
+    const { data: inserted, error: ticketError } = await supabase
+      .from('tickets')
+      .insert(ticketRows)
+      .select();
+
+    if (ticketError) throw ticketError;
+    tickets = inserted;
   }
 
-  const { data: tickets, error: ticketError } = await supabase
-    .from('tickets')
-    .insert(ticketRows)
-    .select();
-
-  if (ticketError) throw ticketError;
-
   if (sendEmail && buyerEmail) {
-    // ── Generate PDF ────────────────────────────────────────────
-    const pdfBuffer = await generateTicketPDF(tickets, event, category);
-
-    // ── Send email: ticket PDF ────────────────────────────────
-    await sendTicketEmail({
-      buyerEmail,
-      buyerName,
-      eventName: event.name,
-      tickets,
-      pdfBuffer
-    });
-
-    console.log(`✅ ${quantity} ticket(s) generated and emailed to ${buyerEmail}`);
+    try {
+      const pdfBuffer = await generateTicketPDF(tickets, event, category, { isPr });
+      await sendTicketEmail({
+        buyerEmail,
+        buyerName,
+        eventName: event.name,
+        eventDate: event.date,
+        eventVenue: event.venue,
+        categoryName: category.name,
+        isPr,
+        tickets,
+        pdfBuffer
+      });
+      await supabase
+        .from('purchases')
+        .update({ email_status: 'sent', email_error: null })
+        .eq('id', purchaseId);
+      console.log(`✅ ${tickets.length} ticket(s) generated and emailed to ${buyerEmail}`);
+    } catch (emailErr) {
+      await supabase
+        .from('purchases')
+        .update({ email_status: 'failed', email_error: emailErr.message })
+        .eq('id', purchaseId);
+      console.error(`⚠️ Tickets minted for ${purchaseId}, but email failed:`, emailErr.message);
+    }
   } else {
-    console.log(`✅ ${quantity} ticket(s) generated (email skipped)`);
+    console.log(`✅ ${tickets.length} ticket(s) generated (email skipped)`);
   }
   return tickets;
 }

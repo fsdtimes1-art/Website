@@ -76,9 +76,11 @@ function saveSession(s) {
 }
 
 function exportSessionCSV(session) {
-  const headers = ['Type', 'Seat / Serial', 'Buyer Name', 'Category', 'Valid', 'Scanned At']
+  const headers = ['Type', 'Ticket Tag', 'Distributor', 'Seat / Serial', 'Buyer Name', 'Category', 'Valid', 'Scanned At']
   const rows = session.scans.map(s => [
-    s.ticketType === 'physical' ? 'Physical' : 'E-Ticket',
+    s.ticketType === 'physical' ? 'Physical' : (s.ticketType === 'event_pass' ? 'Event Pass' : 'E-Ticket'),
+    (s.batchTag || 'paid').toUpperCase(),
+    s.assignedTo  || '—',
     s.seat        || '—',
     s.buyerName   || '—',
     s.category    || '—',
@@ -314,6 +316,60 @@ export default function ScanTicket() {
   const wasScanningRef    = useRef(false)
   const wakeLockRef       = useRef(null)
   const [exportingAll,    setExportingAll]    = useState(false)
+  const [isOnline,        setIsOnline]        = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true))
+  const [offlineQueue,    setOfflineQueue]    = useState(() => {
+    try { return JSON.parse(localStorage.getItem('ft_offline_scan_queue') || '[]') }
+    catch { return [] }
+  })
+  const [syncingQueue,    setSyncingQueue]    = useState(false)
+  const [lockedEventId,   setLockedEventId]   = useState('')
+  const lockedEventIdRef  = useRef('')
+
+  useEffect(() => { lockedEventIdRef.current = lockedEventId }, [lockedEventId])
+
+  useEffect(() => {
+    localStorage.setItem('ft_offline_scan_queue', JSON.stringify(offlineQueue))
+  }, [offlineQueue])
+
+  async function syncOfflineQueue() {
+    const queue = JSON.parse(localStorage.getItem('ft_offline_scan_queue') || '[]')
+    if (!queue.length || syncingQueue) return
+    setSyncingQueue(true)
+    const remaining = []
+    for (const item of queue) {
+      try {
+        const res = await verifyTicket(item.code, item.eventId || lockedEventIdRef.current || '')
+        setLiveScans(prev => [{
+          id:         `sync-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          ticketType: res.ticketType || 'eticket',
+          batchTag:   res.ticket?.batchTag || 'paid',
+          assignedTo: res.ticket?.assignedTo || '',
+          seat:       res.ticket?.seat || item.code.slice(0, 12),
+          buyerName:  res.ticket?.buyerName || 'Offline Synced',
+          category:   res.ticket?.category || '—',
+          event:      res.ticket?.event || '—',
+          valid:      Boolean(res.valid),
+          reason:     res.valid ? 'Synced & Admitted' : (res.message || 'Rejected on sync'),
+          scannedAt:  item.queuedAt,
+        }, ...prev].slice(0, 100))
+      } catch {
+        remaining.push(item)
+      }
+    }
+    setOfflineQueue(remaining)
+    setSyncingQueue(false)
+  }
+
+  useEffect(() => {
+    function onOnline()  { setIsOnline(true); syncOfflineQueue() }
+    function onOffline() { setIsOnline(false) }
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+    }
+  }, [])
 
   useEffect(() => { autoScanRef.current = autoScan }, [autoScan])
   useEffect(() => { soundEnabledRef.current = soundEnabled }, [soundEnabled])
@@ -477,31 +533,7 @@ export default function ScanTicket() {
     setError(null)
     try {
       const raw = qrCode.trim()
-      let data = null
-      if (raw.startsWith('{')) {
-        try {
-          const parsed = JSON.parse(raw)
-          if (parsed && parsed.t === 'FT_PASS') {
-            data = {
-              valid:      true,
-              ticketType: 'event_pass',
-              message:    `${parsed.cat || 'Event Pass'} verified${parsed.org ? ` — ${parsed.org}` : ''}`,
-              ticket: {
-                buyerName: parsed.name || 'Pass Holder',
-                seat:      parsed.id || 'PASS',
-                category:  `${parsed.cat || 'Pass'}${parsed.org ? ` (${parsed.org})` : ''}${parsed.role ? ` · ${parsed.role}` : ''}`,
-                event:     parsed.event || 'Faisalabad Times Event',
-              },
-            }
-          }
-        } catch {
-          // Not JSON — fall through to normal ticket verification
-        }
-      }
-
-      if (!data) {
-        data = await verifyTicket(raw)
-      }
+      const data = await verifyTicket(raw, lockedEventIdRef.current || '')
 
       // Play audio feedback (Green chime or Red warning buzz)
       if (soundEnabledRef.current) {
@@ -512,6 +544,8 @@ export default function ScanTicket() {
       const entry = {
         id:         `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         ticketType: data.ticketType || 'eticket',
+        batchTag:   t.batchTag   || 'paid',
+        assignedTo: t.assignedTo || '',
         seat:       t.seat       || t.seat_number || '—',
         buyerName:  t.buyerName  || '—',
         category:   t.category   || '—',
@@ -545,12 +579,28 @@ export default function ScanTicket() {
       }
     } catch (err) {
       if (soundEnabledRef.current) playScanSound(false)
+      const isNetworkErr = !navigator.onLine || /failed to fetch|networkerror|load failed/i.test(String(err.message || ''))
+      if (isNetworkErr) {
+        const queuedItem = {
+          id:       `q-${Date.now()}`,
+          code:     qrCode.trim(),
+          eventId:  lockedEventIdRef.current || '',
+          queuedAt: new Date().toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour12: true }),
+        }
+        setOfflineQueue(prev => [...prev, queuedItem])
+      }
       if (isAuto) {
         if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
-        setFlashBanner({ valid: false, title: 'ERROR', message: err.message, name: '', detail: '' })
+        setFlashBanner({
+          valid:   false,
+          title:   isNetworkErr ? 'OFFLINE — QUEUED' : 'ERROR',
+          message: isNetworkErr ? 'Network lost — queued for auto-retry when signal returns' : err.message,
+          name:    '',
+          detail:  '',
+        })
         flashTimerRef.current = setTimeout(() => setFlashBanner(null), 2600)
       } else {
-        setError(err.message)
+        setError(isNetworkErr ? 'Network lost — scan queued locally and will retry automatically when connection returns.' : err.message)
       }
     } finally {
       verifyingRef.current = false
@@ -600,6 +650,9 @@ export default function ScanTicket() {
       const data   = await getScannedReport(evId)
       const rows   = (data.scans || []).map(s => [
         s.ticketType,
+        (s.batchTag || 'paid').toUpperCase(),
+        s.assignedTo || '—',
+        s.batchRef   || '—',
         s.seat,
         s.buyerName,
         s.category,
@@ -607,7 +660,7 @@ export default function ScanTicket() {
         s.scannedAt ? new Date(s.scannedAt).toLocaleString('en-PK', { timeZone: 'Asia/Karachi', hour12: true }) : '—',
       ].map(v => `"${String(v).replace(/"/g, '""')}"`))
 
-      const headers = ['Type', 'Seat / Serial', 'Holder Name', 'Category', 'Event', 'Scanned At']
+      const headers = ['Type', 'Ticket Tag', 'Distributor', 'Batch Ref', 'Seat / Serial', 'Holder Name', 'Category', 'Event', 'Scanned At']
       const csv  = [headers.join(','), ...rows.map(r => r.join(','))].join('\r\n')
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
       const url  = URL.createObjectURL(blob)
@@ -714,6 +767,47 @@ export default function ScanTicket() {
         )}
       </div>
 
+      {/* ── Offline / Pending Sync Banner ── */}
+      {(!isOnline || offlineQueue.length > 0) && (
+        <div style={{
+          background: !isOnline ? 'rgba(239, 68, 68, 0.12)' : 'rgba(255, 209, 0, 0.1)',
+          border: `1px solid ${!isOnline ? 'rgba(239, 68, 68, 0.4)' : 'rgba(255, 209, 0, 0.35)'}`,
+          borderRadius: '12px', padding: '12px 18px', marginBottom: '16px',
+          display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '15px' }}>{!isOnline ? '📡' : '🔄'}</span>
+            <div>
+              <div style={{ fontSize: '13px', fontWeight: 700, color: !isOnline ? '#fca5a5' : 'var(--gold)' }}>
+                {!isOnline
+                  ? 'Offline Mode — Scans are being queued locally'
+                  : `Connection Restored — ${offlineQueue.length} queued scan(s) ready to sync`}
+              </div>
+              {offlineQueue.length > 0 && (
+                <div style={{ fontSize: '11px', color: 'var(--gray)', marginTop: '2px' }}>
+                  {offlineQueue.length} ticket scan{offlineQueue.length === 1 ? '' : 's'} stored in browser queue. Will auto-sync when online.
+                </div>
+              )}
+            </div>
+          </div>
+          {offlineQueue.length > 0 && (
+            <button
+              type="button"
+              onClick={() => syncOfflineQueue()}
+              disabled={!isOnline || syncingQueue}
+              className="btn-gold"
+              style={{
+                padding: '7px 14px', fontSize: '11px',
+                opacity: (!isOnline || syncingQueue) ? 0.5 : 1,
+                cursor: (!isOnline || syncingQueue) ? 'not-allowed' : 'pointer',
+              }}
+            >
+              {syncingQueue ? 'Syncing...' : `🔄 Sync Now (${offlineQueue.length})`}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* ── Auto-Scan & Kiosk Toolbar ── */}
       <div style={{
         background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.06)',
@@ -721,6 +815,21 @@ export default function ScanTicket() {
         display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '16px', justifyContent: 'space-between',
       }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '16px' }}>
+          {/* Event Lock Selector */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span style={{ fontSize: '11px', color: 'var(--gray-mid)', fontWeight: '600', textTransform: 'uppercase' }}>🔒 Event Lock:</span>
+            <select
+              className="input"
+              value={lockedEventId}
+              onChange={e => setLockedEventId(e.target.value)}
+              style={{ fontSize: '12px', padding: '6px 10px', width: 'auto', minWidth: '170px', borderColor: lockedEventId ? 'rgba(245,158,11,0.45)' : undefined }}
+            >
+              <option value="">All Events (Unlocked)</option>
+              {events.map(ev => (
+                <option key={ev.id} value={ev.id}>{ev.name}</option>
+              ))}
+            </select>
+          </div>
           {/* Auto-Scan Mode toggle */}
           <label style={{
             display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer',

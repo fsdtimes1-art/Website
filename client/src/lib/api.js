@@ -86,7 +86,8 @@ export async function createWhatsappOrder({
   buyerName,
   buyerEmail,
   buyerPhone,
-  ticketNames
+  ticketNames,
+  promoCode
 }) {
   return request('/payments/create-whatsapp-order', {
     method: 'POST',
@@ -97,7 +98,8 @@ export async function createWhatsappOrder({
       buyerName,
       buyerEmail,
       buyerPhone,
-      ticketNames
+      ticketNames,
+      promoCode
     })
   })
 }
@@ -105,6 +107,105 @@ export async function createWhatsappOrder({
 // Verify payment session on success page
 export async function getPaymentSession(sessionId) {
   return request(`/payments/session/${sessionId}`)
+}
+
+// Direct Transfer checkout APIs
+export async function reserveDirectTransfer({
+  eventId,
+  categoryId,
+  quantity,
+  buyerName,
+  buyerEmail,
+  buyerPhone,
+  ticketNames,
+  promoCode,
+}) {
+  return request('/payments/direct-transfer/reserve', {
+    method: 'POST',
+    body: JSON.stringify({
+      eventId,
+      categoryId,
+      quantity,
+      buyerName,
+      buyerEmail,
+      buyerPhone,
+      ticketNames,
+      promoCode,
+    }),
+  })
+}
+
+export async function validatePromoCode({ eventId, categoryId, quantity, code }) {
+  return request('/payments/validate-promo', {
+    method: 'POST',
+    body: JSON.stringify({ eventId, categoryId, quantity, code }),
+  })
+}
+
+export async function joinEventWaitlist({ eventId, categoryId, name, email, phone }) {
+  return request(`/events/${eventId}/waitlist`, {
+    method: 'POST',
+    body: JSON.stringify({ categoryId, name, email, phone }),
+  })
+}
+
+export async function claimFreeOrder({
+  eventId,
+  categoryId,
+  quantity,
+  buyerName,
+  buyerEmail,
+  buyerPhone,
+  ticketNames,
+  promoCode,
+}) {
+  return request('/payments/claim-free', {
+    method: 'POST',
+    body: JSON.stringify({
+      eventId,
+      categoryId,
+      quantity,
+      buyerName,
+      buyerEmail,
+      buyerPhone,
+      ticketNames,
+      promoCode,
+    }),
+  })
+}
+
+export async function submitDirectTransferProof({ purchaseId, accessToken, transactionRef, file }) {
+  if (previewReadOnly) {
+    throw new Error('This review preview is read-only. Purchase requests are disabled.')
+  }
+  const fd = new FormData()
+  fd.append('accessToken', accessToken)
+  fd.append('transactionRef', transactionRef)
+  fd.append('screenshot', file)
+
+  const res = await fetch(`${BASE}/payments/direct-transfer/${purchaseId}/proof`, {
+    method: 'POST',
+    body: fd,
+  })
+  const data = await res.json()
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed: ${res.status}`)
+  }
+  return data
+}
+
+export async function getPrivateOrder({ purchaseId, token, email }) {
+  const qs = new URLSearchParams()
+  if (token) qs.set('token', token)
+  if (email) qs.set('email', email)
+  return request(`/payments/order/${purchaseId}?${qs.toString()}`)
+}
+
+export async function lookupPrivateOrder({ orderRef, email }) {
+  return request('/payments/order/lookup', {
+    method: 'POST',
+    body: JSON.stringify({ orderRef, email }),
+  })
 }
 
 // ============================================================

@@ -1,6 +1,6 @@
 import { useState }                                       from 'react'
 import { useNavigate }                                    from 'react-router-dom'
-import { verifyAdminKey, setStoredKey, setStoredRole, getMe } from '../lib/api'
+import { loginAdminKey, setStoredSession }                from '../lib/api'
 
 export default function Login() {
   const [key,     setKey]     = useState('')
@@ -15,16 +15,18 @@ export default function Login() {
     setError(null)
 
     try {
-      const ok = await verifyAdminKey(key.trim())
-      if (!ok) {
+      const session = await loginAdminKey(key.trim())
+      if (!session?.sessionToken) {
         setError('Invalid key. Please try again.')
         setLoading(false)
         return
       }
-      setStoredKey(key.trim())
-      const { role } = await getMe()
-      setStoredRole(role)
-      navigate(role === 'scanner' ? '/scan' : '/')
+      setStoredSession({
+        sessionToken: session.sessionToken,
+        role:         session.role,
+        loginAt:      Date.now(),
+      })
+      navigate(session.role === 'scanner' ? '/scan' : '/')
     } catch (err) {
       setError(err.message || 'Something went wrong.')
       setLoading(false)

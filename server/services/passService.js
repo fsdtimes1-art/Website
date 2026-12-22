@@ -1,13 +1,43 @@
+const crypto      = require('crypto');
 const PDFDocument = require('pdfkit');
 const QRCode      = require('qrcode');
 const JSZip       = require('jszip');
 
+function getPassSecret() {
+  const secret = process.env.PASS_HMAC_SECRET || process.env.ADMIN_SECRET_KEY;
+  if (!secret && process.env.NODE_ENV === 'production') {
+    throw new Error('PASS_HMAC_SECRET or ADMIN_SECRET_KEY must be configured in production');
+  }
+  return secret || 'ft-pass-dev-secret';
+}
+
+function signPassData(data) {
+  const canonical = `${data.id}|${data.cat}|${data.name}|${data.org}|${data.role}|${data.event}|${data.phone}`;
+  return crypto.createHmac('sha256', getPassSecret()).update(canonical).digest('hex').slice(0, 24);
+}
+
+function verifyPassSignature(parsed) {
+  if (!parsed || parsed.t !== 'FT_PASS' || !parsed.sig) return false;
+  const expected = signPassData({
+    id:    parsed.id    || '',
+    cat:   parsed.cat   || 'Event Pass',
+    name:  parsed.name  || '',
+    org:   parsed.org   || '',
+    role:  parsed.role  || '',
+    event: parsed.event || '',
+    phone: parsed.phone || '',
+  });
+  const a = Buffer.from(String(parsed.sig), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 /**
- * Builds the JSON payload embedded inside an Event Pass QR code.
- * Compact keys keep the QR clean and scannable while holding full pass info.
+ * Builds the signed JSON payload embedded inside an Event Pass QR code.
+ * Compact keys keep the QR clean and scannable while holding full pass info + HMAC sig.
  */
 function buildPassQrPayload(pass) {
-  return JSON.stringify({
+  const data = {
     t:     'FT_PASS',
     id:    pass.passId,
     cat:   pass.passType || 'Event Pass',
@@ -16,7 +46,9 @@ function buildPassQrPayload(pass) {
     role:  pass.roleOrStall || '',
     event: pass.eventName || '',
     phone: pass.phone || '',
-  });
+  };
+  data.sig = signPassData(data);
+  return JSON.stringify(data);
 }
 
 /**
@@ -190,6 +222,7 @@ async function generateEventPassZip(passes, templateBuffer = null, layout = {}) 
 
 module.exports = {
   buildPassQrPayload,
+  verifyPassSignature,
   generateEventPassPDF,
   generateEventPassZip,
 };

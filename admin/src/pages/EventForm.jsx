@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { useParams, useNavigate }      from 'react-router-dom'
-import { getAdminEvents, createEvent, updateEvent, deleteCategory } from '../lib/api'
+import { getAdminEvents, createEvent, updateEvent, deleteCategory, getEventPromos, createEventPromo, toggleEventPromo, deleteEventPromo, getEventWaitlist, notifyEventWaitlist, uploadEventArtwork } from '../lib/api'
 
 const EMPTY_CAT      = { name: '', price: '', service_fee: '220', total_seats: '' }
 const EMPTY_DISCOUNT = { id: null, label: '', type: 'flat', value: '' }
@@ -19,6 +19,15 @@ function emptyForm() {
     is_featured: false,
     categories:  [{ ...EMPTY_CAT }],
     discounts:   [],
+    whatsapp_enabled:               true,
+    direct_transfer_enabled:        false,
+    direct_transfer_method:         '',
+    direct_transfer_account_title:  '',
+    direct_transfer_account_number: '',
+    direct_transfer_instructions:   '',
+    direct_transfer_hold_minutes:   '30',
+    max_tickets_per_order:          '10',
+    sales_close_at:                 '',
   }
 }
 
@@ -49,6 +58,13 @@ export default function EventForm() {
   const [saving,  setSaving]  = useState(false)
   const [error,   setError]   = useState(null)
   const [success, setSuccess] = useState(false)
+
+  // Promo codes & Waitlist (edit mode)
+  const [promos,      setPromos]      = useState([])
+  const [waitlist,    setWaitlist]    = useState([])
+  const [promoForm,   setPromoForm]   = useState({ code: '', discountType: 'percent', discountValue: '', maxUses: '', expiresAt: '' })
+  const [promoSaving, setPromoSaving] = useState(false)
+  const [uploadingArt, setUploadingArt] = useState(false)
 
   const [showCal,       setShowCal]       = useState(false)
   const [showTime,      setShowTime]      = useState(false)
@@ -152,10 +168,22 @@ export default function EventForm() {
               }))
             : [{ ...EMPTY_CAT }],
           discounts: (event.discounts || []).map(d => ({ ...d, value: String(d.value) })),
+          whatsapp_enabled:               event.whatsapp_enabled ?? true,
+          direct_transfer_enabled:        event.direct_transfer_enabled ?? false,
+          direct_transfer_method:         event.direct_transfer_method || '',
+          direct_transfer_account_title:  event.direct_transfer_account_title || '',
+          direct_transfer_account_number: event.direct_transfer_account_number || '',
+          direct_transfer_instructions:   event.direct_transfer_instructions || '',
+          direct_transfer_hold_minutes:   String(event.direct_transfer_hold_minutes ?? 30),
+          max_tickets_per_order:          String(event.max_tickets_per_order ?? 10),
+          sales_close_at:                 event.sales_close_at ? new Date(event.sales_close_at).toISOString().slice(0, 16) : '',
         })
       })
       .catch(err => setError(err.message))
       .finally(() => setLoading(false))
+
+    getEventPromos(id).then(setPromos).catch(() => {})
+    getEventWaitlist(id).then(setWaitlist).catch(() => {})
   }, [id, isEdit])
 
   // ── Field handlers ───────────────────────────────────────
@@ -203,6 +231,44 @@ export default function EventForm() {
       catch (err) { alert(`Failed to delete category: ${err.message}`); return }
     }
     setForm(f => ({ ...f, categories: f.categories.filter((_, i) => i !== index) }))
+  }
+
+  function moveCategory(index, dir) {
+    const target = index + dir
+    setForm(f => {
+      if (target < 0 || target >= f.categories.length) return f
+      const next = [...f.categories]
+      const [item] = next.splice(index, 1)
+      next.splice(target, 0, item)
+      return { ...f, categories: next }
+    })
+  }
+
+  async function handleAddPromo(e) {
+    e.preventDefault()
+    if (!promoForm.code.trim() || !promoForm.discountValue) return
+    const draft = {
+      code:          promoForm.code.trim().toUpperCase(),
+      discountType:  promoForm.discountType,
+      discountValue: Number(promoForm.discountValue),
+      maxUses:       promoForm.maxUses ? Number(promoForm.maxUses) : null,
+      expiresAt:     promoForm.expiresAt || null,
+    }
+    if (!isEdit) {
+      setPromos(prev => [{ id: `draft-${Date.now()}`, ...draft, discount_type: draft.discountType, discount_value: draft.discountValue, max_uses: draft.maxUses, expires_at: draft.expiresAt, used_count: 0, is_active: true }, ...prev])
+      setPromoForm({ code: '', discountType: 'percent', discountValue: '', maxUses: '', expiresAt: '' })
+      return
+    }
+    setPromoSaving(true)
+    try {
+      const created = await createEventPromo(id, draft)
+      setPromos(prev => [created, ...prev])
+      setPromoForm({ code: '', discountType: 'percent', discountValue: '', maxUses: '', expiresAt: '' })
+    } catch (err) {
+      alert(`Failed to create promo: ${err.message}`)
+    } finally {
+      setPromoSaving(false)
+    }
   }
 
   // ── Calendar ─────────────────────────────────────────────
@@ -285,12 +351,23 @@ export default function EventForm() {
     return `${h}:${mStr} ${ampm}`
   }
 
-  // ── Image upload ─────────────────────────────────────────
-  function handleImageFile(file) {
+  // ── Image upload (5 MB max -> Supabase Storage public URL) ──
+  async function handleImageFile(file) {
     if (!file || !file.type.startsWith('image/')) return
-    const reader = new FileReader()
-    reader.onload = e => setForm(f => ({ ...f, image_file: file, image_url: e.target.result }))
-    reader.readAsDataURL(file)
+    if (file.size > 5 * 1024 * 1024) {
+      setError('Event artwork image must be 5 MB or smaller.')
+      return
+    }
+    setError(null)
+    setUploadingArt(true)
+    try {
+      const { url } = await uploadEventArtwork(file)
+      setForm(f => ({ ...f, image_file: file, image_url: url }))
+    } catch (err) {
+      setError(`Artwork upload failed: ${err.message}`)
+    } finally {
+      setUploadingArt(false)
+    }
   }
 
   function handleDrop(e) {
@@ -324,11 +401,19 @@ export default function EventForm() {
       if (d.type === 'percent' && Number(d.value) > 100)
                             return `Discount ${i+1}: percentage cannot exceed 100.`
     }
+    if (!form.whatsapp_enabled && !form.direct_transfer_enabled) {
+      return 'Enable at least one checkout method (WhatsApp or Direct Transfer).'
+    }
+    if (form.direct_transfer_enabled) {
+      if (!form.direct_transfer_method.trim()) return 'Direct Transfer: receiving method is required (e.g. SadaPay, Meezan Bank, JazzCash).'
+      if (!form.direct_transfer_account_title.trim()) return 'Direct Transfer: account title is required.'
+      if (!form.direct_transfer_account_number.trim()) return 'Direct Transfer: account number / IBAN is required.'
+    }
     return null
   }
 
   // ── Submit ───────────────────────────────────────────────
-  async function handleSubmit() {
+  async function handleSubmit(openPreview = false) {
     const validationError = validate()
     if (validationError) return setError(validationError)
     setError(null); setSaving(true)
@@ -343,12 +428,13 @@ export default function EventForm() {
       venue:       form.venue.trim(),
       is_active:   form.is_active,
       is_featured: form.is_featured,
-      categories:  form.categories.map(c => ({
+      categories:  form.categories.map((c, idx) => ({
         ...(c.id ? { id: c.id } : {}),
         name:        c.name.trim(),
         price:       Number(c.price),
         service_fee: Number(c.service_fee),
         total_seats: Number(c.total_seats),
+        sort_order:  idx,
       })),
       discounts: form.discounts.map(d => ({
         id:    d.id,
@@ -356,10 +442,32 @@ export default function EventForm() {
         type:  d.type,
         value: Number(d.value),
       })),
+      whatsapp_enabled:               Boolean(form.whatsapp_enabled),
+      direct_transfer_enabled:        Boolean(form.direct_transfer_enabled),
+      direct_transfer_method:         form.direct_transfer_method.trim(),
+      direct_transfer_account_title:  form.direct_transfer_account_title.trim(),
+      direct_transfer_account_number: form.direct_transfer_account_number.trim(),
+      direct_transfer_instructions:   form.direct_transfer_instructions.trim(),
+      direct_transfer_hold_minutes:   Number(form.direct_transfer_hold_minutes || 30),
+      max_tickets_per_order:          Number(form.max_tickets_per_order || 10),
+      sales_close_at:                 form.sales_close_at ? new Date(form.sales_close_at).toISOString() : null,
+      ...(!isEdit && promos.length > 0 ? {
+        promos: promos.map(p => ({
+          code:          p.code,
+          discountType:  p.discount_type,
+          discountValue: p.discount_value,
+          maxUses:       p.max_uses,
+          expiresAt:     p.expires_at,
+        })),
+      } : {}),
     }
     try {
-      isEdit ? await updateEvent(id, payload) : await createEvent(payload)
+      const saved = isEdit ? await updateEvent(id, payload) : await createEvent(payload)
       setSuccess(true)
+      if (openPreview && saved?.id) {
+        const clientOrigin = import.meta.env.VITE_CLIENT_URL || 'http://localhost:5173'
+        window.open(`${clientOrigin}/events/${saved.id}/whatsapp`, '_blank', 'noopener,noreferrer')
+      }
       setTimeout(() => navigate('/events'), 1200)
     } catch (err) {
       setError(err.message)
@@ -602,7 +710,8 @@ export default function EventForm() {
               <CategoryRow key={i} cat={cat} index={i}
                 total={form.categories.length}
                 onChange={handleCatField}
-                onRemove={removeCategory} />
+                onRemove={removeCategory}
+                onMove={moveCategory} />
             ))}
           </div>
           <button onClick={addCategory} style={{
@@ -710,12 +819,235 @@ export default function EventForm() {
           </label>
         </Section>
 
+        {/* ── 6. Checkout Options (WhatsApp & Direct Transfer) ── */}
+        <Section number="06" title="Checkout Payment Options">
+          <label style={{ display:'flex', alignItems:'center', gap:'14px', cursor:'pointer', marginBottom:'18px', paddingBottom:'16px', borderBottom:'1px solid rgba(255,255,255,0.06)' }}>
+            <div onClick={() => setForm(f => ({ ...f, whatsapp_enabled: !f.whatsapp_enabled }))} style={{
+              width:'46px', height:'26px', borderRadius:'20px',
+              background: form.whatsapp_enabled ? 'rgba(37,211,102,0.35)' : 'var(--black-3)',
+              border: form.whatsapp_enabled ? '1px solid #25D366' : '1px solid rgba(255,255,255,0.12)',
+              position:'relative', transition:'all 0.2s', flexShrink:0, cursor:'pointer',
+            }}>
+              <div style={{
+                position:'absolute', top:'3px', left: form.whatsapp_enabled ? '24px' : '3px',
+                width:'18px', height:'18px', borderRadius:'50%',
+                background: form.whatsapp_enabled ? '#25D366' : 'var(--gray-dark)',
+                transition:'left 0.2s, background 0.2s',
+              }} />
+            </div>
+            <div>
+              <p style={{ color:'var(--white)', fontSize:'14px', fontWeight:'500' }}>
+                {form.whatsapp_enabled ? 'WhatsApp Ordering Enabled' : 'WhatsApp Ordering Disabled'}
+              </p>
+              <p style={{ color:'var(--gray-mid)', fontSize:'12px', marginTop:'2px' }}>
+                Allow buyers to place orders and send payment proof via WhatsApp.
+              </p>
+            </div>
+          </label>
+
+          <label style={{ display:'flex', alignItems:'center', gap:'14px', cursor:'pointer', marginBottom: form.direct_transfer_enabled ? '18px' : '0' }}>
+            <div onClick={() => setForm(f => ({ ...f, direct_transfer_enabled: !f.direct_transfer_enabled }))} style={{
+              width:'46px', height:'26px', borderRadius:'20px',
+              background: form.direct_transfer_enabled ? 'rgba(245,158,11,0.35)' : 'var(--black-3)',
+              border: form.direct_transfer_enabled ? '1px solid var(--gold)' : '1px solid rgba(255,255,255,0.12)',
+              position:'relative', transition:'all 0.2s', flexShrink:0, cursor:'pointer',
+            }}>
+              <div style={{
+                position:'absolute', top:'3px', left: form.direct_transfer_enabled ? '24px' : '3px',
+                width:'18px', height:'18px', borderRadius:'50%',
+                background: form.direct_transfer_enabled ? 'var(--gold)' : 'var(--gray-dark)',
+                transition:'left 0.2s, background 0.2s',
+              }} />
+            </div>
+            <div>
+              <p style={{ color:'var(--white)', fontSize:'14px', fontWeight:'500' }}>
+                {form.direct_transfer_enabled ? 'Direct Transfer Enabled' : 'Direct Transfer Disabled'}
+              </p>
+              <p style={{ color:'var(--gray-mid)', fontSize:'12px', marginTop:'2px' }}>
+                Allow buyers to reserve tickets, pay via bank/wallet transfer, and upload their screenshot alongside WhatsApp checkout.
+              </p>
+            </div>
+          </label>
+
+          {form.direct_transfer_enabled && (
+            <div style={{ display:'grid', gap:'14px', paddingTop:'4px' }}>
+              <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'12px' }}>
+                <Field label="Receiving Method *">
+                  <input className="input" name="direct_transfer_method" value={form.direct_transfer_method} onChange={handleChange} placeholder="e.g. Meezan Bank / SadaPay / JazzCash" />
+                </Field>
+                <Field label="Account Title *">
+                  <input className="input" name="direct_transfer_account_title" value={form.direct_transfer_account_title} onChange={handleChange} placeholder="e.g. Faisalabad Times" />
+                </Field>
+              </div>
+              <Field label="Account Number / IBAN *">
+                <input className="input" name="direct_transfer_account_number" value={form.direct_transfer_account_number} onChange={handleChange} placeholder="e.g. PK12MEZN0001234567890123 or 0300-1234567" />
+              </Field>
+              <Field label="Extra Transfer Instructions (optional)">
+                <input className="input" name="direct_transfer_instructions" value={form.direct_transfer_instructions} onChange={handleChange} placeholder="e.g. Put your order reference in transfer remarks and upload screenshot." />
+              </Field>
+              <Field label="Seat Hold Timer (Minutes · 5 to 180)">
+                <input className="input" name="direct_transfer_hold_minutes" type="number" min="5" max="180" value={form.direct_transfer_hold_minutes} onChange={handleChange} placeholder="30" />
+              </Field>
+            </div>
+          )}
+
+          <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'12px', marginTop:'16px', paddingTop:'16px', borderTop:'1px solid rgba(255,255,255,0.06)' }}>
+            <Field label="Max Tickets Per Order (1–50)">
+              <input className="input" name="max_tickets_per_order" type="number" min="1" max="50" value={form.max_tickets_per_order} onChange={handleChange} placeholder="10" />
+            </Field>
+            <Field label="Ticket Sales Close Time (Optional)">
+              <input className="input" name="sales_close_at" type="datetime-local" value={form.sales_close_at} onChange={handleChange} />
+            </Field>
+          </div>
+        </Section>
+
+        {/* ── 7. Promo / Coupon Codes (Create & Edit Mode) ── */}
+        <Section number="07" title="Promo / Coupon Codes">
+            <form onSubmit={handleAddPromo} style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit, minmax(120px, 1fr))', gap:'10px', alignItems:'end' }}>
+              <div>
+                <label style={catLabelStyle}>Code *</label>
+                <input className="input" placeholder="e.g. FSD20" value={promoForm.code} onChange={e => setPromoForm(p => ({ ...p, code: e.target.value.toUpperCase() }))} required />
+              </div>
+              <div>
+                <label style={catLabelStyle}>Type</label>
+                <select className="input" value={promoForm.discountType} onChange={e => setPromoForm(p => ({ ...p, discountType: e.target.value }))}>
+                  <option value="percent">Percent (%)</option>
+                  <option value="flat">Flat (PKR)</option>
+                </select>
+              </div>
+              <div>
+                <label style={catLabelStyle}>Value *</label>
+                <input className="input" type="number" min="1" placeholder="20" value={promoForm.discountValue} onChange={e => setPromoForm(p => ({ ...p, discountValue: e.target.value }))} required />
+              </div>
+              <div>
+                <label style={catLabelStyle}>Max Uses</label>
+                <input className="input" type="number" min="1" placeholder="Unlimited" value={promoForm.maxUses} onChange={e => setPromoForm(p => ({ ...p, maxUses: e.target.value }))} />
+              </div>
+              <div>
+                <label style={catLabelStyle}>Expiry Date</label>
+                <input className="input" type="date" value={promoForm.expiresAt} onChange={e => setPromoForm(p => ({ ...p, expiresAt: e.target.value }))} />
+              </div>
+              <button type="submit" disabled={promoSaving} className="btn-gold" style={{ padding:'11px 14px', fontSize:'12px' }}>
+                {promoSaving ? 'Adding…' : '+ Add Promo'}
+              </button>
+            </form>
+
+            {promos.length > 0 && (
+              <div style={{ display:'flex', flexDirection:'column', gap:'8px', marginTop:'8px' }}>
+                {promos.map(p => (
+                  <div key={p.id} style={{
+                    display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:'10px',
+                    background:'var(--black-3)', border:'1px solid rgba(255,255,255,0.06)', borderRadius:'8px', padding:'10px 14px',
+                  }}>
+                    <div>
+                      <strong style={{ color:'var(--gold)', letterSpacing:'1px' }}>{p.code}</strong>
+                      <span style={{ color:'var(--white)', fontSize:'12px', marginLeft:'10px' }}>
+                        {p.discount_type === 'percent' ? `${p.discount_value}% OFF` : `PKR ${Number(p.discount_value).toLocaleString()} OFF`}
+                      </span>
+                      <span style={{ color:'var(--gray-mid)', fontSize:'11px', marginLeft:'10px' }}>
+                        Used: {p.used_count || 0}{p.max_uses ? `/${p.max_uses}` : ' (∞)'}
+                        {p.expires_at ? ` · Exp: ${new Date(p.expires_at).toLocaleDateString('en-PK')}` : ''}
+                      </span>
+                    </div>
+                    <div style={{ display:'flex', gap:'8px' }}>
+                      {isEdit && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const upd = await toggleEventPromo(p.id)
+                            setPromos(prev => prev.map(x => x.id === p.id ? upd : x))
+                          }}
+                          style={{
+                            background: p.is_active ? 'rgba(34,197,94,0.12)' : 'rgba(255,255,255,0.05)',
+                            border: `1px solid ${p.is_active ? 'rgba(34,197,94,0.35)' : 'rgba(255,255,255,0.12)'}`,
+                            color: p.is_active ? '#4ade80' : 'var(--gray-mid)', fontSize:'11px', padding:'4px 10px', borderRadius:'6px', cursor:'pointer',
+                          }}
+                        >
+                          {p.is_active ? 'Active' : 'Paused'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (isEdit) await deleteEventPromo(p.id)
+                          setPromos(prev => prev.filter(x => x.id !== p.id))
+                        }}
+                        style={{ background:'rgba(239,68,68,0.1)', border:'1px solid rgba(239,68,68,0.3)', color:'#f87171', fontSize:'11px', padding:'4px 10px', borderRadius:'6px', cursor:'pointer' }}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Section>
+
+        {/* ── 8. Sold-Out Waitlist (Edit Mode) ── */}
+        {isEdit && (
+          <Section number="08" title={`Sold-Out Waitlist (${waitlist.length})`}>
+            {waitlist.length === 0 ? (
+              <p style={{ color:'var(--gray-mid)', fontSize:'13px' }}>No waitlist signups yet. When a tier sells out, visitors can leave their contact details here.</p>
+            ) : (
+              <>
+                <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:'10px' }}>
+                  <p style={{ color:'var(--gray-mid)', fontSize:'12px' }}>
+                    {waitlist.filter(w => !w.notified).length} pending notification
+                  </p>
+                  <button
+                    type="button"
+                    disabled={waitlist.filter(w => !w.notified).length === 0}
+                    onClick={async () => {
+                      try {
+                        const res = await notifyEventWaitlist(id)
+                        alert(`Notified ${res.notified} waitlist user(s) via email!`)
+                        getEventWaitlist(id).then(setWaitlist).catch(() => {})
+                      } catch (err) {
+                        alert(`Failed to notify waitlist: ${err.message}`)
+                      }
+                    }}
+                    className="btn-gold"
+                    style={{ fontSize:'12px', padding:'8px 14px', opacity: waitlist.filter(w => !w.notified).length === 0 ? 0.5 : 1 }}
+                  >
+                    📧 Notify Waitlist via Email
+                  </button>
+                </div>
+                <div style={{ display:'flex', flexDirection:'column', gap:'8px', maxHeight:'220px', overflowY:'auto' }}>
+                  {waitlist.map(w => (
+                    <div key={w.id} style={{
+                      display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:'8px',
+                      background:'var(--black-3)', borderRadius:'8px', padding:'10px 14px', fontSize:'12px',
+                    }}>
+                      <div>
+                        <strong style={{ color:'var(--white)' }}>{w.name}</strong>
+                        <span style={{ color:'var(--gray-mid)', marginLeft:'8px' }}>{w.email}</span>
+                        {w.phone && <span style={{ color:'var(--gray-mid)', marginLeft:'8px' }}>· {w.phone}</span>}
+                      </div>
+                      <div style={{ display:'flex', alignItems:'center', gap:'8px' }}>
+                        <span style={{ color:'var(--gold)', fontSize:'11px', fontWeight:'600' }}>
+                          {w.seat_categories?.name || 'Tier'}
+                        </span>
+                        <span style={{ fontSize:'10px', fontWeight:'700', color: w.notified ? '#4ade80' : 'var(--gray-mid)' }}>
+                          {w.notified ? '✓ Notified' : 'Pending'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </Section>
+        )}
+
         {/* ── Submit ── */}
-        <div style={{ display:'flex', justifyContent:'flex-end', gap:'12px', paddingTop:'8px' }}>
+        <div style={{ display:'flex', justifyContent:'flex-end', gap:'12px', paddingTop:'8px', flexWrap:'wrap' }}>
           <button onClick={() => navigate('/events')} className="btn-ghost" style={{ fontSize:'14px' }}>
             Cancel
           </button>
-          <button onClick={handleSubmit} disabled={saving} className="btn-gold"
+          <button onClick={() => handleSubmit(true)} disabled={saving} className="btn-ghost" style={{ fontSize:'14px', borderColor:'rgba(245,158,11,0.45)', color:'var(--gold)' }}>
+            Save &amp; Preview ↗
+          </button>
+          <button onClick={() => handleSubmit(false)} disabled={saving} className="btn-gold"
             style={{
               fontSize:'14px', padding:'12px 32px',
               opacity: saving ? 0.7 : 1, cursor: saving ? 'not-allowed' : 'pointer',
@@ -986,7 +1318,7 @@ function Field({ label, children }) {
 }
 
 // ── Category row ─────────────────────────────────────────────
-function CategoryRow({ cat, index, total, onChange, onRemove }) {
+function CategoryRow({ cat, index, total, onChange, onRemove, onMove }) {
   const hasSales = cat.sold_seats > 0
   return (
     <div style={{
@@ -1008,18 +1340,32 @@ function CategoryRow({ cat, index, total, onChange, onRemove }) {
             </span>
           )}
         </p>
-        {total > 1 && (
-          <button onClick={() => onRemove(index)} style={{
-            background:'transparent', border:'1px solid rgba(239,68,68,0.2)',
-            color:'#f87171', fontSize:'11px', padding:'4px 10px',
-            borderRadius:'4px', cursor:'pointer', transition:'all 0.15s',
-          }}
-            onMouseEnter={e => e.currentTarget.style.background = 'rgba(239,68,68,0.1)'}
-            onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-          >
-            Remove
-          </button>
-        )}
+        <div style={{ display:'flex', gap:'6px', alignItems:'center' }}>
+          {total > 1 && (
+            <>
+              <button type="button" disabled={index === 0} onClick={() => onMove?.(index, -1)} title="Move up"
+                style={{ background:'transparent', border:'1px solid rgba(255,255,255,0.12)', color:'var(--gray-light)', fontSize:'11px', padding:'3px 8px', borderRadius:'4px', cursor: index === 0 ? 'not-allowed' : 'pointer', opacity: index === 0 ? 0.35 : 1 }}>
+                ↑
+              </button>
+              <button type="button" disabled={index === total - 1} onClick={() => onMove?.(index, 1)} title="Move down"
+                style={{ background:'transparent', border:'1px solid rgba(255,255,255,0.12)', color:'var(--gray-light)', fontSize:'11px', padding:'3px 8px', borderRadius:'4px', cursor: index === total - 1 ? 'not-allowed' : 'pointer', opacity: index === total - 1 ? 0.35 : 1 }}>
+                ↓
+              </button>
+            </>
+          )}
+          {total > 1 && (
+            <button onClick={() => onRemove(index)} style={{
+              background:'transparent', border:'1px solid rgba(239,68,68,0.2)',
+              color:'#f87171', fontSize:'11px', padding:'4px 10px',
+              borderRadius:'4px', cursor:'pointer', transition:'all 0.15s',
+            }}
+              onMouseEnter={e => e.currentTarget.style.background = 'rgba(239,68,68,0.1)'}
+              onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+            >
+              Remove
+            </button>
+          )}
+        </div>
       </div>
       <div style={{ display:'grid', gridTemplateColumns:'2fr 1fr 1fr 1fr', gap:'12px' }}>
         <div>

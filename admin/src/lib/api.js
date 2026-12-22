@@ -1,34 +1,56 @@
 const BASE = (import.meta.env.VITE_API_URL || '') + '/api/admin'
 
-// ── stored key ───────────────────────────────────────────────
-export function getStoredKey()  { return localStorage.getItem('admin_key')  || '' }
-export function getStoredRole() { return localStorage.getItem('admin_role') || '' }
+// ── short-lived opaque session token (never stores raw admin/scanner secret key) ──
+export function getStoredKey()  { return sessionStorage.getItem('ft_session_token') || '' }
+export function getStoredRole() { return sessionStorage.getItem('ft_session_role') || '' }
 export function getStoredLoginAt() {
-  const v = localStorage.getItem('admin_login_at')
+  const v = sessionStorage.getItem('ft_session_login_at')
   return v ? Number(v) : null
 }
 
-export function setStoredKey(key)   { localStorage.setItem('admin_key',  key)  }
-export function setStoredRole(role) { localStorage.setItem('admin_role', role) }
-export function setStoredLoginAt(ts = Date.now()) {
-  localStorage.setItem('admin_login_at', String(ts))
-}
-
-export function clearStoredKey() {
+export function setStoredSession({ sessionToken, role, loginAt = Date.now() }) {
+  sessionStorage.setItem('ft_session_token', sessionToken)
+  sessionStorage.setItem('ft_session_role', role)
+  sessionStorage.setItem('ft_session_login_at', String(loginAt))
+  // Clean up any legacy raw keys from localStorage
   localStorage.removeItem('admin_key')
   localStorage.removeItem('admin_role')
   localStorage.removeItem('admin_login_at')
 }
 
+export function setStoredKey(key)   { sessionStorage.setItem('ft_session_token', key) }
+export function setStoredRole(role) { sessionStorage.setItem('ft_session_role', role) }
+export function setStoredLoginAt(ts = Date.now()) {
+  sessionStorage.setItem('ft_session_login_at', String(ts))
+}
+
+export function clearStoredKey() {
+  const token = getStoredKey()
+  sessionStorage.removeItem('ft_session_token')
+  sessionStorage.removeItem('ft_session_role')
+  sessionStorage.removeItem('ft_session_login_at')
+  localStorage.removeItem('admin_key')
+  localStorage.removeItem('admin_role')
+  localStorage.removeItem('admin_login_at')
+  if (token) {
+    fetch(`${BASE}/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => {})
+  }
+}
+
 // ── generic fetch helper ─────────────────────────────────────
 async function request(path, options = {}, useAdminBase = true) {
   const base = useAdminBase ? BASE : (import.meta.env.VITE_API_URL || '') + '/api'
+  const token = getStoredKey()
   const res  = await fetch(`${base}${path}`, {
-    // Required for Vercel-authenticated cross-origin Preview API requests.
+    // Required for HttpOnly cookie & Vercel-authenticated cross-origin Preview API requests.
     credentials: 'include',
     headers: {
       'Content-Type':  'application/json',
-      'x-admin-key':   getStoredKey(),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...options.headers,
     },
     ...options,
@@ -37,6 +59,11 @@ async function request(path, options = {}, useAdminBase = true) {
   const data = await res.json()
 
   if (!res.ok) {
+    if (res.status === 401) {
+      sessionStorage.removeItem('ft_session_token')
+      sessionStorage.removeItem('ft_session_role')
+      sessionStorage.removeItem('ft_session_login_at')
+    }
     throw new Error(data.error || `Request failed: ${res.status}`)
   }
 
@@ -47,20 +74,47 @@ async function request(path, options = {}, useAdminBase = true) {
 // AUTH
 // ============================================================
 
-export async function verifyAdminKey(key) {
-  const res = await fetch(`${BASE}/me`, {
-    // Carry the logged-in browser's Vercel Preview credential to the backend Preview.
+export async function loginAdminKey(key) {
+  const res = await fetch(`${BASE}/login`, {
+    method: 'POST',
     credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-admin-key':  key,
-    },
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key }),
   })
-  return res.ok
+  if (!res.ok) return null
+  return res.json()
+}
+
+export async function verifyAdminKey(key) {
+  const session = await loginAdminKey(key)
+  return Boolean(session?.sessionToken)
 }
 
 export async function getMe() {
   return request('/me')
+}
+
+// ============================================================
+// ACCESS KEYS & AUDIT LOGS
+// ============================================================
+
+export async function getAccessKeys() {
+  return request('/keys')
+}
+
+export async function createAccessKey(payload) {
+  return request('/keys', {
+    method: 'POST',
+    body:   JSON.stringify(payload),
+  })
+}
+
+export async function revokeAccessKey(id) {
+  return request(`/keys/${id}/revoke`, { method: 'PATCH' })
+}
+
+export async function getAuditLogs() {
+  return request('/audit-logs')
 }
 
 // ============================================================
@@ -133,7 +187,7 @@ export async function downloadSeparatePurchasePdfs(purchaseId, label) {
   const url = `${BASE}/purchases/${purchaseId}/separate-pdfs`
   const res = await fetch(url, {
     credentials: 'include',
-    headers: { 'x-admin-key': getStoredKey() },
+    headers: { Authorization: `Bearer ${getStoredKey()}` },
   })
   if (!res.ok) {
     let errMsg = `HTTP ${res.status}`
@@ -158,8 +212,82 @@ export async function resendTicketEmail(id) {
   return request(`/purchases/${id}/resend-email`, { method: 'POST' })
 }
 
-export async function voidETicket(ticketId) {
-  return request(`/tickets/${ticketId}/void`, { method: 'PATCH' })
+export async function voidETicket(ticketId, releaseSeat = false) {
+  return request(`/tickets/${ticketId}/void`, {
+    method: 'PATCH',
+    body:   JSON.stringify({ releaseSeat }),
+  })
+}
+
+export async function updateTicketAttendee(ticketId, buyerName) {
+  return request(`/tickets/${ticketId}/attendee`, {
+    method: 'PATCH',
+    body:   JSON.stringify({ buyerName }),
+  })
+}
+
+export async function getEventPromos(eventId) {
+  return request(`/events/${eventId}/promos`)
+}
+
+export async function createEventPromo(eventId, payload) {
+  return request(`/events/${eventId}/promos`, {
+    method: 'POST',
+    body:   JSON.stringify(payload),
+  })
+}
+
+export async function toggleEventPromo(promoId) {
+  return request(`/promos/${promoId}/toggle`, { method: 'PATCH' })
+}
+
+export async function deleteEventPromo(promoId) {
+  return request(`/promos/${promoId}`, { method: 'DELETE' })
+}
+
+export async function getEventWaitlist(eventId) {
+  return request(`/events/${eventId}/waitlist`)
+}
+
+export async function notifyEventWaitlist(eventId) {
+  return request(`/events/${eventId}/waitlist/notify`, { method: 'POST' })
+}
+
+export async function uploadEventArtwork(file) {
+  const token = getStoredKey()
+  const fd = new FormData()
+  fd.append('artwork', file)
+  const res = await fetch(`${BASE}/events/artwork`, {
+    method:      'POST',
+    credentials: 'include',
+    headers:     token ? { Authorization: `Bearer ${token}` } : {},
+    body:        fd,
+  })
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || `Artwork upload failed: ${res.status}`)
+  return data
+}
+
+export async function reviewPurchase(purchaseId, { action, reason = '' }) {
+  return request(`/purchases/${purchaseId}/review`, {
+    method: 'POST',
+    body:   JSON.stringify({ action, reason }),
+  })
+}
+
+export async function fetchPurchaseProofBlob(purchaseId) {
+  const token = getStoredKey()
+  const res = await fetch(`${BASE}/purchases/${purchaseId}/proof`, {
+    credentials: 'include',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  if (!res.ok) {
+    let errMsg = `HTTP ${res.status}`
+    try { const j = await res.json(); errMsg = j.error || errMsg } catch (_) {}
+    throw new Error(errMsg)
+  }
+  const blob = await res.blob()
+  return URL.createObjectURL(blob)
 }
 
 // ============================================================
@@ -199,8 +327,11 @@ export async function reorderPortfolioItems(orderedIds) {
 // TICKET VERIFY  (not under /admin prefix)
 // ============================================================
 
-export async function verifyTicket(qrCode) {
-  return request(`/tickets/verify/${qrCode}`, { method: 'POST' }, false)
+export async function verifyTicket(qrCode, eventId = '') {
+  return request(`/tickets/verify/${encodeURIComponent(qrCode)}`, {
+    method: 'POST',
+    body: JSON.stringify(eventId ? { eventId } : {}),
+  }, false)
 }
 
 export async function getScannedReport(eventId) {
@@ -221,7 +352,7 @@ async function ptRequest(path, options = {}) {
     credentials: 'include',
     ...rest,
     headers: {
-      'x-admin-key': getStoredKey(),  // always included
+      ...(getStoredKey() ? { Authorization: `Bearer ${getStoredKey()}` } : {}),
       ...(extraHeaders || {}),
     },
   })
@@ -268,7 +399,7 @@ export async function getPhysicalBatchPdfUrl(batchId, batchRef, layout = {}) {
   const url = `${PT_BASE}/batches/${batchId}/pdf${qsStr ? `?${qsStr}` : ''}`
   const res = await fetch(url, {
     credentials: 'include',
-    headers: { 'x-admin-key': getStoredKey() },
+    headers: { Authorization: `Bearer ${getStoredKey()}` },
   })
   if (!res.ok) {
     // Try to parse JSON error, fall back to status text
@@ -283,6 +414,14 @@ export async function getPhysicalBatchPdfUrl(batchId, batchRef, layout = {}) {
 
 export async function deletePhysicalBatch(batchId) {
   return ptRequest(`/batches/${batchId}`, { method: 'DELETE' })
+}
+
+export async function updatePhysicalBatch(batchId, payload) {
+  return ptRequest(`/batches/${batchId}`, {
+    method:  'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body:    JSON.stringify(payload),
+  })
 }
 
 export async function getPhysicalTickets(params = {}) {

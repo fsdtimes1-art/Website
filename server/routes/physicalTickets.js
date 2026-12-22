@@ -154,9 +154,72 @@ router.get('/batches', async (req, res) => {
       ticketCounts: countsMap[b.id] || { active: 0, inactive: 0, void: 0, scanned: 0 },
     }));
 
+    // Attach print audit counts/last printed
+    if (batchIds.length > 0) {
+      try {
+        const { data: logs } = await supabase
+          .from('physical_batch_print_logs')
+          .select('batch_id, printed_by, printed_at')
+          .in('batch_id', batchIds)
+          .order('printed_at', { ascending: false });
+        const logMap = {};
+        (logs || []).forEach((l) => {
+          if (!logMap[l.batch_id]) logMap[l.batch_id] = { count: 0, lastPrintedBy: l.printed_by, lastPrintedAt: l.printed_at };
+          logMap[l.batch_id].count++;
+        });
+        enriched.forEach((b) => {
+          b.printCount = logMap[b.id]?.count || 0;
+          b.lastPrintedBy = logMap[b.id]?.lastPrintedBy || null;
+          b.lastPrintedAt = logMap[b.id]?.lastPrintedAt || null;
+        });
+      } catch {
+        // Non-fatal if print log table not yet migrated
+      }
+    }
+
     res.json(enriched);
   } catch (err) {
     console.error('List batches error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================
+// PATCH /api/admin/physical-tickets/batches/:id
+// Update whole-batch tag (paid | pr | complimentary | sponsor) or assigned_to distributor
+// ============================================================
+router.patch('/batches/:id', async (req, res) => {
+  try {
+    const batchId = req.params.id;
+    const { batchTag, assignedTo } = req.body || {};
+    const updates = {};
+
+    if (batchTag !== undefined) {
+      const allowed = ['paid', 'pr', 'complimentary', 'sponsor'];
+      if (!allowed.includes(String(batchTag))) {
+        return res.status(400).json({ error: `batchTag must be one of: ${allowed.join(', ')}` });
+      }
+      updates.batch_tag = String(batchTag);
+    }
+    if (assignedTo !== undefined) {
+      updates.assigned_to = String(assignedTo || '').trim();
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ error: 'Nothing to update' });
+    }
+
+    const { data, error } = await supabase
+      .from('physical_ticket_batches')
+      .update(updates)
+      .eq('id', batchId)
+      .select()
+      .single();
+
+    if (error || !data) return res.status(404).json({ error: 'Batch not found' });
+    res.json(data);
+  } catch (err) {
+    console.error('Update batch error:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -241,6 +304,8 @@ router.post('/batches', upload.single('template'), async (req, res) => {
       ticketW = '180',
       ticketH = '70',
       serialAlign = 'below',
+      batchTag = 'paid',
+      assignedTo = '',
     } = req.body;
 
     const quantity    = parseInt(quantityRaw, 10);
@@ -333,6 +398,8 @@ router.post('/batches', upload.single('template'), async (req, res) => {
         ticket_w:    parseFloat(ticketW),
         ticket_h:    parseFloat(ticketH),
         serial_align: serialAlign === 'above' ? 'above' : 'below',
+        batch_tag:   ['paid', 'pr', 'complimentary', 'sponsor'].includes(String(batchTag)) ? String(batchTag) : 'paid',
+        assigned_to: String(assignedTo || '').trim(),
       })
       .select()
       .single();
@@ -392,6 +459,12 @@ router.get('/batches/:id/pdf', async (req, res) => {
           .download(batch.pdf_url);
         if (!dlErr && fileData) {
           const buf = Buffer.from(await fileData.arrayBuffer());
+          Promise.resolve(supabase.from('physical_batch_print_logs').insert({
+            batch_id:   batchId,
+            batch_ref:  batch.batch_ref,
+            printed_by: req.adminAccount || 'admin',
+            printed_at: new Date().toISOString(),
+          })).catch(() => {});
           res.set('Content-Type', 'application/pdf');
           res.set('Content-Disposition', `attachment; filename="${batch.batch_ref}.pdf"`);
           res.set('Content-Length', String(buf.length));
@@ -460,13 +533,20 @@ router.get('/batches/:id/pdf', async (req, res) => {
     res.set('Content-Length', String(pdfBuffer.length));
     res.send(pdfBuffer);
 
+    // Log batch PDF download for re-print audit
+    Promise.resolve(supabase.from('physical_batch_print_logs').insert({
+      batch_id:   batchId,
+      batch_ref:  batch.batch_ref,
+      printed_by: req.adminAccount || 'admin',
+      printed_at: new Date().toISOString(),
+    })).catch(() => {});
+
     // ── Cache to storage asynchronously (fire and forget) ─────
     // Don't await — the client already has their file
     uploadPDFToStorage(pdfBuffer, batch.batch_ref)
       .then(pdfPath => {
-        supabase.from('physical_ticket_batches')
-          .update({ pdf_url: pdfPath }).eq('id', batchId)
-          .then(() => {}).catch(() => {});
+        Promise.resolve(supabase.from('physical_ticket_batches')
+          .update({ pdf_url: pdfPath }).eq('id', batchId)).catch(() => {});
       })
       .catch(err => console.warn(`Storage cache failed for ${batch.batch_ref}: ${err.message}`));
 
@@ -523,7 +603,7 @@ router.get('/tickets', async (req, res) => {
 // Checks seat_categories BEFORE updating physical_tickets, chunks IDs by 200,
 // and if force=true expands total_seats when physical count exceeds cap.
 // ============================================================
-async function activateTicketsHelper(toActivate, adminAccount, force = false) {
+async function activateTicketsHelper(toActivate, adminAccount, force = false, assignedTo = '') {
   if (!toActivate || toActivate.length === 0) {
     return { activated: 0 };
   }
@@ -575,6 +655,7 @@ async function activateTicketsHelper(toActivate, adminAccount, force = false) {
         status:       'active',
         activated_at: now,
         activated_by: adminAccount || 'admin',
+        ...(assignedTo ? { assigned_to: assignedTo } : {}),
       })
       .in('id', slice);
 
@@ -600,7 +681,7 @@ async function activateTicketsHelper(toActivate, adminAccount, force = false) {
 // ============================================================
 router.post('/tickets/activate', async (req, res) => {
   try {
-    const { batchId, fromSerial, toSerial, force = false } = req.body;
+    const { batchId, fromSerial, toSerial, force = false, assignedTo = '' } = req.body;
 
     if (!batchId || fromSerial == null || toSerial == null) {
       return res.status(400).json({ error: 'batchId, fromSerial, and toSerial are required' });
@@ -638,7 +719,7 @@ router.post('/tickets/activate', async (req, res) => {
       });
     }
 
-    const result = await activateTicketsHelper(toActivate, req.adminAccount, Boolean(force));
+    const result = await activateTicketsHelper(toActivate, req.adminAccount, Boolean(force), String(assignedTo || '').trim());
 
     res.json({
       activated:  result.activated,
@@ -676,7 +757,7 @@ router.post('/tickets/activate-batches', async (req, res) => {
       return res.status(400).json({ error: 'All tickets in the selected batches are already active or voided.' });
     }
 
-    const result = await activateTicketsHelper(toActivate, req.adminAccount, Boolean(force));
+    const result = await activateTicketsHelper(toActivate, req.adminAccount, Boolean(force), String(assignedTo || '').trim());
     res.json({ activated: result.activated, batchesCount: batchIds.length });
   } catch (err) {
     console.error('Bulk activate batches error:', err);
@@ -709,7 +790,7 @@ router.post('/tickets/activate-event', async (req, res) => {
       return res.status(400).json({ error: 'No inactive physical tickets found for this event.' });
     }
 
-    const result = await activateTicketsHelper(toActivate, req.adminAccount, Boolean(force));
+    const result = await activateTicketsHelper(toActivate, req.adminAccount, Boolean(force), String(assignedTo || '').trim());
     res.json({ activated: result.activated, eventId });
   } catch (err) {
     console.error('Activate event physical tickets error:', err);
@@ -768,7 +849,11 @@ router.post('/tickets/void', async (req, res) => {
 
     const { error: updateErr } = await supabase
       .from('physical_tickets')
-      .update({ status: 'void' })
+      .update({
+        status:    'void',
+        voided_at: new Date().toISOString(),
+        voided_by: req.adminAccount || 'admin',
+      })
       .in('id', ids);
 
     if (updateErr) throw updateErr;
