@@ -84,12 +84,12 @@ router.post('/verify/:qrCode', adminAuth, requireAdminOrScanner, async (req, res
 
     let { data, error } = await supabase
       .rpc('admin_verify_ticket_by_qr', {
-        p_qr: qrCode,
-        ...(expectedEventId ? { p_expected_event_id: expectedEventId } : {}),
+        p_qr:                qrCode,
+        p_expected_event_id: expectedEventId || null,
       });
 
     // Fallback if older 1-arg RPC is still deployed on Supabase
-    if (error && expectedEventId && /function.*admin_verify_ticket_by_qr/i.test(error.message || '')) {
+    if (error && /function.*admin_verify_ticket_by_qr|Could not choose the best candidate/i.test(error.message || '')) {
       const fallback = await supabase.rpc('admin_verify_ticket_by_qr', { p_qr: qrCode });
       data = fallback.data;
       error = fallback.error;

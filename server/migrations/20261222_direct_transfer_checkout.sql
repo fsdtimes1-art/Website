@@ -196,6 +196,7 @@ ALTER TABLE physical_tickets
   ADD COLUMN IF NOT EXISTS voided_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS voided_by TEXT;
 
+DROP FUNCTION IF EXISTS public.admin_verify_ticket_by_qr(TEXT);
 CREATE OR REPLACE FUNCTION public.admin_verify_ticket_by_qr(p_qr TEXT, p_expected_event_id UUID DEFAULT NULL)
 RETURNS JSONB
 LANGUAGE plpgsql
