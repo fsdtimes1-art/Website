@@ -12,6 +12,8 @@ import Portfolio      from './pages/Portfolio'
 import PhysicalTickets from './pages/PhysicalTickets'
 import EventPasses    from './pages/EventPasses'
 import OnSpotBilling  from './pages/OnSpotBilling'
+import AccessKeys     from './pages/AccessKeys'
+import AuditLogs      from './pages/AuditLogs'
 
 const SCANNER_SESSION_MS = 60 * 60 * 1000 // 1 hour
 
@@ -149,6 +151,12 @@ export default function App() {
       } />
       <Route path="/portfolio" element={
         <RequireAuth><RequireAdmin><AdminShell><Portfolio /></AdminShell></RequireAdmin></RequireAuth>
+      } />
+      <Route path="/keys" element={
+        <RequireAuth><RequireAdmin><AdminShell><AccessKeys /></AdminShell></RequireAdmin></RequireAuth>
+      } />
+      <Route path="/audit-logs" element={
+        <RequireAuth><RequireAdmin><AdminShell><AuditLogs /></AdminShell></RequireAdmin></RequireAuth>
       } />
 
       {/* Scan — open to both roles */}

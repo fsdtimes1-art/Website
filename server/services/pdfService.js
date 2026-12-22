@@ -11,7 +11,8 @@ const JSZip       = require('jszip');
  * @param {Object} category - seat_category row
  * @returns {Promise<Buffer>}
  */
-async function generateTicketPDF(tickets, event, category) {
+async function generateTicketPDF(tickets, event, category, options = {}) {
+  const isPr = Boolean(options.isPr);
   return new Promise(async (resolve, reject) => {
     try {
       // Ticket size: standard boarding-pass proportions
@@ -89,7 +90,7 @@ async function generateTicketPDF(tickets, event, category) {
           { label: 'PASSENGER',  value: ticket.buyer_name },
           { label: 'CATEGORY',   value: category.name },
           { label: 'SEAT NO.',   value: ticket.seat_number },
-          { label: 'PRICE',      value: `PKR ${Number(category.price).toLocaleString()}` }
+          { label: 'PRICE',      value: isPr ? 'PKR 0 (PR)' : `PKR ${Number(category.price).toLocaleString()}` }
         ];
 
         boxes.forEach((box, idx) => {
@@ -178,14 +179,14 @@ async function generateTicketPDF(tickets, event, category) {
  * @param {Object} category - seat_category row
  * @returns {Promise<Buffer>}
  */
-async function generateSeparateTicketPDFsZip(tickets, event, category) {
+async function generateSeparateTicketPDFsZip(tickets, event, category, options = {}) {
   const zip = new JSZip();
   const BATCH_SIZE = 25;
 
   for (let i = 0; i < tickets.length; i += BATCH_SIZE) {
     const chunk = tickets.slice(i, i + BATCH_SIZE);
     const buffers = await Promise.all(
-      chunk.map((t) => generateTicketPDF([t], event, category))
+      chunk.map((t) => generateTicketPDF([t], event, category, options))
     );
     chunk.forEach((t, idx) => {
       const safeName = (t.seat_number || t.id || `ticket-${i + idx + 1}`)

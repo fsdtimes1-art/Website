@@ -13,6 +13,8 @@ const NAV = [
   { path: '/on-spot-billing',  icon: '💵', label: 'On-Spot Billing'  },
   { path: '/scan',             icon: '📷', label: 'Scan Ticket'      },
   { path: '/portfolio',        icon: '🏆', label: 'Portfolio'        },
+  { path: '/keys',             icon: '🔑', label: 'Access Keys'      },
+  { path: '/audit-logs',       icon: '📜', label: 'Audit Log'        },
 ]
 
 export default function Sidebar({ isOpen, onClose }) {

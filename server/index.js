@@ -9,8 +9,16 @@ const adminRouter           = require('./routes/admin');
 const portfolioRouter       = require('./routes/portfolio');
 const paymentsRouter        = require('./routes/payments');
 const physicalTicketsRouter = require('./routes/physicalTickets');
+const { adminAuth, requireAdmin } = require('./lib/auth');
 
 const app = express();
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 
 // Allow requests from both client and admin frontends
 const allowedOrigins = [
@@ -57,18 +65,29 @@ app.use('/api/admin',     adminRouter);
 app.use('/api/portfolio', portfolioRouter);
 app.use('/api/payments',  paymentsRouter);
 
-// Physical ticketing — admin-only, inline auth guard (mirrors admin.js key logic).
-// Accepts key in 'x-admin-key' header OR '?key=' query param.
-// The query param is needed for direct browser navigation (PDF download links)
-// because browser GET requests don't send custom headers.
-app.use('/api/admin/physical-tickets', (req, res, next) => {
-  const key = req.headers['x-admin-key'] || req.query.key;
-  if (!key) return res.status(401).json({ error: 'Unauthorized' });
-  const validKeys = [process.env.ADMIN_SECRET_KEY, process.env.ADMIN2_SECRET_KEY].filter(Boolean);
-  if (!validKeys.includes(key)) return res.status(403).json({ error: 'Forbidden' });
-  req.adminAccount = key === process.env.ADMIN_SECRET_KEY ? 'admin' : 'admin2';
-  next();
-}, physicalTicketsRouter);
+// Physical ticketing — admin-only, uses short-lived server session or header auth
+app.use('/api/admin/physical-tickets', adminAuth, requireAdmin, physicalTicketsRouter);
+
+// Test-only mail capture & public artwork inspection (never active in production)
+if (process.env.TEST_MODE === 'true') {
+  const { getCapturedEmails, clearCapturedEmails } = require('./services/emailService');
+  const testDb = require('./lib/testDb');
+  app.get('/api/test/captured-emails', (_req, res) => {
+    res.json({ emails: getCapturedEmails() });
+  });
+  app.post('/api/test/captured-emails/clear', (_req, res) => {
+    clearCapturedEmails();
+    res.json({ ok: true });
+  });
+  app.get('/api/test/storage/:bucket/*', (req, res) => {
+    const bucket = req.params.bucket;
+    const path = req.params[0];
+    const item = testDb._storage?.[bucket]?.get(path);
+    if (!item) return res.status(404).send('Not found');
+    res.setHeader('Content-Type', item.contentType);
+    res.send(item.buffer);
+  });
+}
 
 // Health check
 app.get('/api/health', (req, res) => {

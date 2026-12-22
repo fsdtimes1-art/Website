@@ -107,16 +107,18 @@ export default function Dashboard() {
           }}>
             <StatCard
               label="Total Revenue"
-              value={`PKR ${Number(data.totalRevenue).toLocaleString()}`}
+              value={`PKR ${Number(data.netRevenue ?? data.totalRevenue).toLocaleString()}`}
               icon="💰"
-              sub="From completed purchases"
+              sub={data.voidedRevenue > 0
+                ? `Gross PKR ${Number(data.totalRevenue).toLocaleString()} − PKR ${Number(data.voidedRevenue).toLocaleString()} voided`
+                : 'From completed purchases'}
               highlight
             />
             <StatCard
-              label="E-Tickets Generated / Sold"
+              label="E-Tickets Sold (Paid)"
               value={data.totalTickets.toLocaleString()}
               icon="🎟️"
-              sub={`${data.scannedTickets} entered · ${data.remainingTickets ?? Math.max(0, data.totalTickets - data.scannedTickets - (data.voidedTickets ?? 0))} remaining · ${data.voidedTickets ?? 0} voided`}
+              sub={`${data.scannedTickets} entered · ${data.remainingTickets ?? Math.max(0, data.totalTickets - data.scannedTickets - (data.voidedTickets ?? 0))} remaining · ${data.prTickets ?? 0} PR/Comp`}
             />
             <StatCard
               label="Active Events"

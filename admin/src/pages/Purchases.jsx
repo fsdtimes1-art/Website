@@ -1,6 +1,6 @@
 // admin/src/pages/Purchases.jsx
 import { useEffect, useState } from 'react'
-import { getPurchases, getAdminEvents, createManualSale, verifyWhatsappPurchase, deletePendingPurchase, exportPurchasesCSV, voidETicket, resendTicketEmail, downloadSeparatePurchasePdfs } from '../lib/api'
+import { getPurchases, getAdminEvents, createManualSale, verifyWhatsappPurchase, deletePendingPurchase, exportPurchasesCSV, voidETicket, updateTicketAttendee, resendTicketEmail, downloadSeparatePurchasePdfs, reviewPurchase, fetchPurchaseProofBlob } from '../lib/api'
 
 export default function Purchases() {
   const [purchases, setPurchases] = useState([])
@@ -21,6 +21,15 @@ export default function Purchases() {
   const [dateFrom,     setDateFrom]     = useState('')
   const [dateTo,       setDateTo]       = useState('')
 
+  // ── Direct Transfer Review Modal state ──
+  const [reviewTarget, setReviewTarget] = useState(null)
+  const [proofUrl,     setProofUrl]     = useState(null)
+  const [proofLoading, setProofLoading] = useState(false)
+  const [proofError,   setProofError]   = useState(null)
+  const [reviewReason, setReviewReason] = useState('')
+  const [reviewing,    setReviewing]    = useState(false)
+  const [reviewErr,    setReviewErr]    = useState(null)
+
   // ── Manual-sale modal state ──
   const [showModal,   setShowModal]   = useState(false)
   const [submitting,  setSubmitting]  = useState(false)
@@ -28,7 +37,7 @@ export default function Purchases() {
   const [form, setForm] = useState({
     eventId: '', categoryId: '', quantity: 1,
     buyerName: '', buyerEmail: '', buyerPhone: '',
-    sendEmail: true, downloadSeparatePdfs: false,
+    sendEmail: true, downloadSeparatePdfs: false, isPr: false,
   })
 
   const selectedEvent      = events.find(ev => ev.id === form.eventId)
@@ -61,6 +70,7 @@ export default function Purchases() {
     if (p.added_by === 'onspot_physical' || p.status === 'event_pass') return false
     if (statusFilter === 'whatsapp'  && p.status !== 'whatsapp_pending') return false
     if (statusFilter === 'completed' && p.status !== 'completed')        return false
+    if (statusFilter === 'review' && !['awaiting_transfer', 'under_review', 'correction_requested', 'rejected', 'expired'].includes(p.status)) return false
     // Date range filter
     if (dateFrom) {
       const from = new Date(dateFrom)
@@ -75,9 +85,11 @@ export default function Purchases() {
     if (!search.trim()) return true
     const q = search.toLowerCase()
     return (
-      p.buyer_name?.toLowerCase().includes(q)  ||
-      p.buyer_email?.toLowerCase().includes(q) ||
-      p.buyer_phone?.toLowerCase().includes(q) ||
+      p.buyer_name?.toLowerCase().includes(q)      ||
+      p.buyer_email?.toLowerCase().includes(q)     ||
+      p.buyer_phone?.toLowerCase().includes(q)     ||
+      p.transfer_ref?.toLowerCase().includes(q)    ||
+      p.transaction_ref?.toLowerCase().includes(q) ||
       p.tickets?.some(t => t.seat_number?.toLowerCase().includes(q))
     )
   })
@@ -88,6 +100,7 @@ export default function Purchases() {
       await resendTicketEmail(id)
       setResendOk(id)
       setTimeout(() => setResendOk(null), 3000)
+      await fetchPurchases()
     } catch (err) {
       alert(`Failed to resend: ${err.message}`)
     } finally {
@@ -95,9 +108,57 @@ export default function Purchases() {
     }
   }
 
+  async function openReviewModal(purchase) {
+    setReviewTarget(purchase)
+    setReviewReason(purchase.review_reason || '')
+    setReviewErr(null)
+    setProofError(null)
+    if (proofUrl) {
+      URL.revokeObjectURL(proofUrl)
+      setProofUrl(null)
+    }
+    if (purchase.proof_storage_path) {
+      setProofLoading(true)
+      try {
+        const blobUrl = await fetchPurchaseProofBlob(purchase.id)
+        setProofUrl(blobUrl)
+      } catch (err) {
+        setProofError(err.message)
+      } finally {
+        setProofLoading(false)
+      }
+    }
+  }
+
+  function closeReviewModal() {
+    if (proofUrl) URL.revokeObjectURL(proofUrl)
+    setProofUrl(null)
+    setReviewTarget(null)
+    setReviewErr(null)
+  }
+
+  async function handleReviewAction(action) {
+    if (!reviewTarget) return
+    setReviewErr(null)
+    if ((action === 'request_correction' || action === 'reject') && !reviewReason.trim()) {
+      setReviewErr('Please enter a reason before requesting correction or rejecting.')
+      return
+    }
+    setReviewing(true)
+    try {
+      await reviewPurchase(reviewTarget.id, { action, reason: reviewReason.trim() })
+      closeReviewModal()
+      await fetchPurchases()
+    } catch (err) {
+      setReviewErr(err.message)
+    } finally {
+      setReviewing(false)
+    }
+  }
+
   const totalRevenue = filtered
     .filter(p => p.status === 'completed')
-    .reduce((s, p) => s + Number(p.total_amount), 0)
+    .reduce((s, p) => s + Number(p.netAmount ?? p.total_amount), 0)
 
   const totalTickets = filtered.reduce(
     (s, p) => s + (p.tickets?.length || 0), 0
@@ -136,12 +197,13 @@ export default function Purchases() {
         buyerEmail: form.buyerEmail,
         buyerPhone: form.buyerPhone,
         sendEmail:  form.sendEmail,
+        isPr:       form.isPr,
       })
       setShowModal(false)
       setForm({
         eventId: '', categoryId: '', quantity: 1,
         buyerName: '', buyerEmail: '', buyerPhone: '',
-        sendEmail: true, downloadSeparatePdfs: false,
+        sendEmail: true, downloadSeparatePdfs: false, isPr: false,
       })
       await fetchPurchases()
       if (wantSeparateZip && created?.id) {
@@ -237,6 +299,7 @@ export default function Purchases() {
       <div style={{ display: 'flex', gap: '6px', marginBottom: '12px', flexWrap: 'wrap' }}>
         {[
           { key: 'all',       label: 'All'             },
+          { key: 'review',    label: 'Payment Review'  },
           { key: 'whatsapp',  label: 'WhatsApp Pending' },
           { key: 'completed', label: 'Completed'        },
         ].map(f => (
@@ -469,18 +532,32 @@ export default function Purchases() {
                     onResend={() => handleResend(p.id)}
                     resending={resendingId === p.id}
                     resendOk={resendOk === p.id}
+                    onReview={() => openReviewModal(p)}
                     onDownloadSeparatePdfs={() => handleDownloadSeparatePdfs(p.id, p.buyer_name)}
                     downloadingZip={downloadingZipId === p.id}
-                    onVoidTicket={async (ticketId, seatNumber) => {
-                      if (!window.confirm(`Void ticket ${seatNumber}? The holder will not be able to enter. This cannot be undone.`)) return
+                    onVoidTicket={async (ticketId, seatNumber, releaseSeat = false) => {
+                      const msg = releaseSeat
+                        ? `Void ticket ${seatNumber} AND release 1 seat back to inventory so it can be resold? This cannot be undone.`
+                        : `Void ticket ${seatNumber}? The holder will not be able to enter. This cannot be undone.`
+                      if (!window.confirm(msg)) return
                       setVoidingTicketId(ticketId)
                       try {
-                        await voidETicket(ticketId)
+                        await voidETicket(ticketId, releaseSeat)
                         await fetchPurchases()
                       } catch (err) {
                         alert(`Failed to void ticket: ${err.message}`)
                       } finally {
                         setVoidingTicketId(null)
+                      }
+                    }}
+                    onEditAttendee={async (ticketId, currentName) => {
+                      const nextName = window.prompt('Edit attendee full name:', currentName || '')
+                      if (nextName === null || !nextName.trim() || nextName.trim() === currentName) return
+                      try {
+                        await updateTicketAttendee(ticketId, nextName.trim())
+                        await fetchPurchases()
+                      } catch (err) {
+                        alert(`Failed to update attendee name: ${err.message}`)
                       }
                     }}
                     voidingTicketId={voidingTicketId}
@@ -492,6 +569,200 @@ export default function Purchases() {
           </div>
         )}
       </div>
+
+      {/* ── Direct Transfer Review Modal ── */}
+      {reviewTarget && (
+        <div
+          onClick={closeReviewModal}
+          style={{
+            position: 'fixed', inset: 0, zIndex: 10001,
+            background: 'rgba(0,0,0,0.78)', backdropFilter: 'blur(4px)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px',
+          }}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            style={{
+              background: 'var(--black-2)', border: '1px solid rgba(245,158,11,0.35)',
+              borderRadius: '16px', width: '100%', maxWidth: '680px', maxHeight: '90vh', overflowY: 'auto',
+              padding: '28px', boxShadow: '0 24px 80px rgba(0,0,0,0.65)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '18px' }}>
+              <div>
+                <p style={{ color: 'var(--gold)', fontSize: '10px', fontWeight: '700', letterSpacing: '2px', textTransform: 'uppercase' }}>
+                  Direct Transfer Verification
+                </p>
+                <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '26px', letterSpacing: '2px', color: 'var(--white)', marginTop: '4px' }}>
+                  {reviewTarget.transfer_ref || reviewTarget.id.slice(-8).toUpperCase()}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={closeReviewModal}
+                style={{ background: 'transparent', border: 'none', color: 'var(--gray-mid)', fontSize: '20px', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Warnings */}
+            {(reviewTarget.duplicate_tx_ref_warning || reviewTarget.is_overdue || reviewTarget.late_submission) && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '16px' }}>
+                {reviewTarget.duplicate_tx_ref_warning && (
+                  <div style={{ background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.35)', color: '#fca5a5', padding: '10px 12px', borderRadius: '8px', fontSize: '12px' }}>
+                    ⚠️ <strong>Duplicate Reference Warning:</strong> Transaction reference <code>{reviewTarget.transaction_ref}</code> appears on multiple orders. Verify carefully before approving.
+                  </div>
+                )}
+                {reviewTarget.is_overdue && (
+                  <div style={{ background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.35)', color: 'var(--gold)', padding: '10px 12px', borderRadius: '8px', fontSize: '12px' }}>
+                    ⏰ <strong>Overdue Review / Hold:</strong> This transfer has been waiting for over 60 minutes or passed its hold window.
+                  </div>
+                )}
+                {reviewTarget.late_submission && (
+                  <div style={{ background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.35)', color: 'var(--gold)', padding: '10px 12px', borderRadius: '8px', fontSize: '12px' }}>
+                    ⚠️ <strong>Late Proof Submission:</strong> Proof was submitted after initial hold expiry. Seat availability will be re-checked on approval.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Order & Receiving Account Snapshot */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '18px' }}>
+              <div style={{ background: 'var(--black-3)', borderRadius: '10px', padding: '12px 14px' }}>
+                <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '700', textTransform: 'uppercase' }}>Buyer &amp; Order</p>
+                <p style={{ color: 'var(--white)', fontSize: '14px', fontWeight: '600', marginTop: '4px' }}>{reviewTarget.buyer_name}</p>
+                <p style={{ color: 'var(--gray-mid)', fontSize: '12px' }}>{reviewTarget.buyer_email}</p>
+                {reviewTarget.buyer_phone && <p style={{ color: 'var(--gray-mid)', fontSize: '12px' }}>{reviewTarget.buyer_phone}</p>}
+                <p style={{ color: 'var(--gold)', fontSize: '15px', fontWeight: '700', marginTop: '6px' }}>
+                  Expected: PKR {Number(reviewTarget.total_amount || 0).toLocaleString()} ({reviewTarget.quantity || 1} ticket{(reviewTarget.quantity || 1) > 1 ? 's' : ''})
+                </p>
+              </div>
+              <div style={{ background: 'var(--black-3)', borderRadius: '10px', padding: '12px 14px' }}>
+                <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '700', textTransform: 'uppercase' }}>Receiving Account &amp; Transfer Ref</p>
+                <p style={{ color: 'var(--white)', fontSize: '13px', fontWeight: '600', marginTop: '4px' }}>
+                  {reviewTarget.transfer_instructions_snapshot?.method || 'Direct Transfer'}
+                </p>
+                <p style={{ color: 'var(--gray-light)', fontSize: '12px' }}>
+                  {reviewTarget.transfer_instructions_snapshot?.accountTitle || '—'} · {reviewTarget.transfer_instructions_snapshot?.accountNumber || '—'}
+                </p>
+                <p style={{ color: '#4ade80', fontSize: '12px', fontWeight: '700', marginTop: '8px' }}>
+                  TX Ref: {reviewTarget.transaction_ref || 'Not submitted yet'}
+                </p>
+                <p style={{ color: 'var(--gray-dark)', fontSize: '11px', marginTop: '2px' }}>
+                  Status: {reviewTarget.status?.toUpperCase()}
+                </p>
+              </div>
+            </div>
+
+            {/* Private Proof Screenshot */}
+            <div style={{ background: 'var(--black-3)', borderRadius: '10px', padding: '14px', marginBottom: '18px' }}>
+              <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '700', textTransform: 'uppercase', marginBottom: '10px' }}>
+                Payment Proof Screenshot (Admin-Only Private Storage)
+              </p>
+              {proofLoading ? (
+                <p style={{ color: 'var(--gray-mid)', fontSize: '13px' }}>Loading screenshot…</p>
+              ) : proofError ? (
+                <p style={{ color: '#f87171', fontSize: '13px' }}>⚠️ {proofError}</p>
+              ) : proofUrl ? (
+                <img src={proofUrl} alt="Payment proof" style={{ maxWidth: '100%', maxHeight: '320px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.1)' }} />
+              ) : (
+                <p style={{ color: 'var(--gray-dark)', fontSize: '13px' }}>No screenshot uploaded yet.</p>
+              )}
+            </div>
+
+            {/* Previous reviewer log */}
+            {reviewTarget.reviewed_by && (
+              <div style={{ background: 'rgba(255,255,255,0.03)', borderRadius: '8px', padding: '10px 12px', marginBottom: '14px', fontSize: '12px', color: 'var(--gray-light)' }}>
+                Last reviewed by <strong>{reviewTarget.reviewed_by}</strong> on {new Date(reviewTarget.reviewed_at).toLocaleString('en-PK')}
+                {reviewTarget.review_reason && <span> — Reason: {reviewTarget.review_reason}</span>}
+              </div>
+            )}
+
+            {/* Reason input & Actions */}
+            {reviewTarget.status !== 'completed' && reviewTarget.status !== 'rejected' && (
+              <>
+                <div style={{ marginBottom: '12px' }}>
+                  <label style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '700', textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>
+                    Message / Note to Buyer (sent in email for Request Correction or Reject)
+                  </label>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+                    {[
+                      'Screenshot is blurry — please upload a clearer image.',
+                      'Transaction ID does not match our bank statement.',
+                      'Amount transferred is incomplete.',
+                      'Wrong receiving account used.',
+                    ].map(preset => (
+                      <button
+                        type="button"
+                        key={preset}
+                        onClick={() => setReviewReason(preset)}
+                        style={{
+                          background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.1)',
+                          color: 'var(--gray-light)', fontSize: '10px', padding: '4px 8px',
+                          borderRadius: '6px', cursor: 'pointer',
+                        }}
+                      >
+                        + {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <textarea
+                    className="input"
+                    rows={2}
+                    value={reviewReason}
+                    onChange={e => setReviewReason(e.target.value)}
+                    placeholder="Write a clear message for the buyer (e.g. Please re-upload a clear screenshot showing the Transaction ID)…"
+                    style={{ width: '100%', resize: 'vertical' }}
+                  />
+                </div>
+
+                {reviewErr && (
+                  <div style={{ background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.35)', color: '#f87171', padding: '10px 12px', borderRadius: '8px', fontSize: '12px', marginBottom: '12px' }}>
+                    ⚠️ {reviewErr}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    disabled={reviewing}
+                    onClick={() => handleReviewAction('approve')}
+                    style={{
+                      flex: 1.4, background: '#22c55e', border: 'none', color: '#000',
+                      fontWeight: '700', fontSize: '13px', padding: '11px', borderRadius: '8px', cursor: reviewing ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    {reviewing ? 'Processing…' : '✓ Approve & Issue Tickets'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reviewing}
+                    onClick={() => handleReviewAction('request_correction')}
+                    style={{
+                      flex: 1, background: 'rgba(245,158,11,0.15)', border: '1px solid rgba(245,158,11,0.45)',
+                      color: 'var(--gold)', fontWeight: '700', fontSize: '12px', padding: '11px', borderRadius: '8px', cursor: reviewing ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    ↩ Request Correction
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reviewing}
+                    onClick={() => handleReviewAction('reject')}
+                    style={{
+                      flex: 0.8, background: 'rgba(239,68,68,0.15)', border: '1px solid rgba(239,68,68,0.4)',
+                      color: '#f87171', fontWeight: '700', fontSize: '12px', padding: '11px', borderRadius: '8px', cursor: reviewing ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    ✕ Reject
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* ── Permanent deletion confirmation — eligible pending orders only ── */}
       {deleteTarget && (
@@ -675,6 +946,21 @@ export default function Purchases() {
                 <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', fontSize: '13px', color: 'var(--white)' }}>
                   <input
                     type="checkbox"
+                    checked={form.isPr}
+                    onChange={e => setForm(f => ({ ...f, isPr: e.target.checked }))}
+                    style={{ accentColor: 'var(--gold)', width: '16px', height: '16px', cursor: 'pointer' }}
+                  />
+                  <span>
+                    <strong style={{ color: '#a9f4ff' }}>PR / Complimentary Ticket (PKR 0)</strong>
+                    <span style={{ display: 'block', color: 'var(--gray-mid)', fontSize: '11px' }}>
+                      Prints PKR 0 (PR) on PDF &amp; excludes from paid sales dashboard totals
+                    </span>
+                  </span>
+                </label>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', fontSize: '13px', color: 'var(--white)' }}>
+                  <input
+                    type="checkbox"
                     checked={form.downloadSeparatePdfs}
                     onChange={e => setForm(f => ({ ...f, downloadSeparatePdfs: e.target.checked }))}
                     style={{ accentColor: 'var(--gold)', width: '16px', height: '16px', cursor: 'pointer' }}
@@ -767,6 +1053,7 @@ export default function Purchases() {
 }
 
 function getDisplayAmount(p) {
+  if (p.added_by === 'pr_comp') return 0
   if (p.added_by === 'admin2') {
     const tickets = p.tickets || []
     const price = tickets[0]?.seat_categories?.price || 0
@@ -775,7 +1062,7 @@ function getDisplayAmount(p) {
   return Number(p.total_amount)
 }
 
-function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify, verifying, onDelete, deleting, onResend, resending, resendOk, onDownloadSeparatePdfs, downloadingZip, onVoidTicket, voidingTicketId }) {
+function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify, verifying, onDelete, deleting, onResend, resending, resendOk, onReview, onDownloadSeparatePdfs, downloadingZip, onVoidTicket, onEditAttendee, voidingTicketId }) {
     const tickets = p.tickets || []
   const scanned = tickets.filter(t => t.scanned).length
   const voided  = tickets.filter(t => t.voided).length
@@ -849,7 +1136,7 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
           </p>
           {tickets.length > 0 && (
             <p style={{ color: scanned > 0 ? '#4ade80' : 'var(--gray-dark)', fontSize: '11px', marginTop: '2px' }}>
-              {scanned}/{tickets.length} scanned
+              {scanned}/{tickets.length} scanned{voided > 0 ? ` · ${voided} voided` : ''}
             </p>
           )}
         </td>
@@ -859,9 +1146,16 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
           <p style={{
             fontFamily: 'var(--font-display)', fontSize: '16px',
             letterSpacing: '1px', color: 'var(--gold)',
+            textDecoration: voided > 0 && p.netAmount !== undefined && p.netAmount < displayAmount ? 'line-through' : 'none',
+            opacity: voided > 0 && p.netAmount !== undefined && p.netAmount < displayAmount ? 0.6 : 1,
           }}>
             PKR {displayAmount.toLocaleString()}
           </p>
+          {voided > 0 && p.netAmount !== undefined && p.netAmount < displayAmount && (
+            <p style={{ color: '#4ade80', fontSize: '11px', fontWeight: '700', marginTop: '2px' }}>
+              Net: PKR {Number(p.netAmount).toLocaleString()}
+            </p>
+          )}
         </td>
 {/* Status */}
         <td style={{ minWidth: '160px' }}>
@@ -877,8 +1171,49 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
               width: '5px', height: '5px', borderRadius: '50%',
               background: p.status === 'completed' ? '#4ade80' : p.status === 'whatsapp_pending' ? '#25D366' : 'var(--gold)',
             }} />
-            {p.status === 'whatsapp_pending' ? 'WHATSAPP PENDING' : (p.status?.toUpperCase() || 'UNKNOWN')}
+            {p.status === 'whatsapp_pending' ? 'WHATSAPP PENDING' : (p.status?.replace(/_/g, ' ').toUpperCase() || 'UNKNOWN')}
           </span>
+
+          {(p.duplicate_tx_ref_warning || p.is_overdue || p.email_status === 'failed' || p.added_by === 'pr_comp') && (
+            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '4px' }}>
+              {p.added_by === 'pr_comp' && (
+                <span style={{ background: 'rgba(41,220,255,0.14)', color: '#a9f4ff', fontSize: '9px', fontWeight: '700', padding: '2px 6px', borderRadius: '8px' }}>
+                  PR / COMP (PKR 0)
+                </span>
+              )}
+              {p.duplicate_tx_ref_warning && (
+                <span style={{ background: 'rgba(239,68,68,0.15)', color: '#f87171', fontSize: '9px', fontWeight: '700', padding: '2px 6px', borderRadius: '8px' }}>
+                  DUP TX REF
+                </span>
+              )}
+              {p.is_overdue && (
+                <span style={{ background: 'rgba(245,158,11,0.15)', color: 'var(--gold)', fontSize: '9px', fontWeight: '700', padding: '2px 6px', borderRadius: '8px' }}>
+                  OVERDUE
+                </span>
+              )}
+              {p.email_status === 'failed' && (
+                <span style={{ background: 'rgba(239,68,68,0.15)', color: '#f87171', fontSize: '9px', fontWeight: '700', padding: '2px 6px', borderRadius: '8px' }}>
+                  EMAIL FAILED
+                </span>
+              )}
+            </div>
+          )}
+
+          {['awaiting_transfer', 'under_review', 'correction_requested', 'expired', 'rejected'].includes(p.status) && (
+            <button
+              onClick={e => { e.stopPropagation(); onReview() }}
+              style={{
+                display: 'block', marginTop: '6px',
+                background: p.status === 'under_review' ? 'var(--gold)' : 'rgba(245,158,11,0.15)',
+                border: '1px solid rgba(245,158,11,0.45)',
+                color: p.status === 'under_review' ? '#000' : 'var(--gold)',
+                fontSize: '11px', fontWeight: '700',
+                padding: '5px 12px', borderRadius: '14px', cursor: 'pointer',
+              }}
+            >
+              🔍 {p.status === 'under_review' ? 'Review Proof' : 'Inspect Transfer'}
+            </button>
+          )}
 
           {p.status === 'whatsapp_pending' && (
             <button
@@ -1020,6 +1355,11 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
                       <p style={{ color: 'var(--gray-mid)', fontSize: '11px', marginTop: '3px' }}>
                         {t.seat_categories?.name || 'General'}
                       </p>
+                      {t.buyer_name && (
+                        <p style={{ color: 'var(--white)', fontSize: '11px', marginTop: '2px' }}>
+                          👤 {t.buyer_name}
+                        </p>
+                      )}
 
                       {/* Status badge */}
                       {t.voided ? (
@@ -1044,23 +1384,50 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
                           }}>
                             ○ NOT YET SCANNED
                           </p>
-                          {/* Void button — only for non-scanned, non-voided tickets */}
-                          <button
-                            onClick={e => { e.stopPropagation(); onVoidTicket(t.id, t.seat_number) }}
-                            disabled={isVoiding}
-                            style={{
-                              marginTop: '8px',
-                              background: 'rgba(239,68,68,0.12)',
-                              border: '1px solid rgba(239,68,68,0.35)',
-                              color: '#f87171', fontSize: '10px', fontWeight: '700',
-                              padding: '4px 10px', borderRadius: '12px',
-                              cursor: isVoiding ? 'not-allowed' : 'pointer',
-                              opacity: isVoiding ? 0.6 : 1,
-                              letterSpacing: '0.3px',
-                            }}
-                          >
-                            {isVoiding ? 'Voiding…' : '✕ Void Ticket'}
-                          </button>
+                          {/* Edit attendee name & Void buttons */}
+                          <div style={{ display: 'flex', gap: '6px', marginTop: '8px', flexWrap: 'wrap' }}>
+                            <button
+                              onClick={e => { e.stopPropagation(); onEditAttendee(t.id, t.buyer_name) }}
+                              style={{
+                                background: 'rgba(245,158,11,0.12)',
+                                border: '1px solid rgba(245,158,11,0.35)',
+                                color: 'var(--gold)', fontSize: '10px', fontWeight: '700',
+                                padding: '4px 9px', borderRadius: '12px', cursor: 'pointer',
+                              }}
+                            >
+                              ✎ Edit Name
+                            </button>
+                            <button
+                              onClick={e => { e.stopPropagation(); onVoidTicket(t.id, t.seat_number, false) }}
+                              disabled={isVoiding}
+                              style={{
+                                background: 'rgba(239,68,68,0.12)',
+                                border: '1px solid rgba(239,68,68,0.35)',
+                                color: '#f87171', fontSize: '10px', fontWeight: '700',
+                                padding: '4px 10px', borderRadius: '12px',
+                                cursor: isVoiding ? 'not-allowed' : 'pointer',
+                                opacity: isVoiding ? 0.6 : 1,
+                                letterSpacing: '0.3px',
+                              }}
+                            >
+                              {isVoiding ? 'Voiding…' : '✕ Void'}
+                            </button>
+                            <button
+                              onClick={e => { e.stopPropagation(); onVoidTicket(t.id, t.seat_number, true) }}
+                              disabled={isVoiding}
+                              title="Void ticket and release 1 seat back to event capacity"
+                              style={{
+                                background: 'rgba(59,130,246,0.12)',
+                                border: '1px solid rgba(59,130,246,0.35)',
+                                color: '#93c5fd', fontSize: '10px', fontWeight: '700',
+                                padding: '4px 10px', borderRadius: '12px',
+                                cursor: isVoiding ? 'not-allowed' : 'pointer',
+                                opacity: isVoiding ? 0.6 : 1,
+                              }}
+                            >
+                              ↺ Void &amp; Release Seat
+                            </button>
+                          </div>
                         </>
                       )}
                     </div>
