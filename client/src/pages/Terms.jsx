@@ -122,8 +122,9 @@ export default function Terms() {
               <LegalSection id="payments" title="3. Payments & Fees">
                 <p>
                   Prices are displayed in PKR and may include a booking or service fee, shown before checkout is
-                  completed. Payments are processed through our third-party payment provider; we do not store your
-                  full card details on our own servers.
+                  completed. For bank or wallet transfers, follow the payment instructions for your event and
+                  submit your receipt and transaction reference through checkout or the official WhatsApp chat.
+                  A temporary reservation does not confirm payment.
                 </p>
                 <ul>
                   <li>All payments must clear before a ticket is confirmed and issued.</li>

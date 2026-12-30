@@ -42,7 +42,7 @@ export default function Privacy() {
             fontSize: '14px',
             maxWidth: '480px',
           }}>
-            Last updated: January 2026 &middot; How we collect, use, and protect your information
+            How we collect, use, and protect your information
           </p>
         </div>
       </section>
@@ -88,22 +88,21 @@ export default function Privacy() {
 
               <p style={{ color: 'var(--gray-light)', fontSize: '14px', lineHeight: '1.7', marginBottom: '40px' }}>
                 This Privacy Policy explains how FaisalabadTimes.co ("we", "us", "our") collects, uses, stores,
-                and protects your personal information when you use our platform to browse events, buy or sell
-                tickets, or manage an organizer account.
+                and protects your personal information when you use our platform to browse events, reserve tickets or submit payment proof.
               </p>
 
               <LegalSection id="collect" title="1. Information We Collect">
                 <ul>
-                  <li><strong style={{ color: 'var(--white)' }}>Account info</strong> — name, email, phone number, password (stored encrypted)</li>
+                  <li><strong style={{ color: 'var(--white)' }}>Booking details</strong> — buyer name, email, phone number and attendee names</li>
                   <li><strong style={{ color: 'var(--white)' }}>Order info</strong> — events booked, ticket type/quantity, order history</li>
-                  <li><strong style={{ color: 'var(--white)' }}>Payment info</strong> — handled by our payment processor; we don't store full card numbers</li>
+                  <li><strong style={{ color: 'var(--white)' }}>Payment info</strong> — transfer reference, receipt screenshot and payment review status</li>
                   <li><strong style={{ color: 'var(--white)' }}>Technical data</strong> — IP address, device/browser type, pages visited, cookies</li>
                 </ul>
               </LegalSection>
 
               <LegalSection id="use" title="2. How We Use It">
                 <ul>
-                  <li>To create and manage your account and process ticket purchases;</li>
+                  <li>To reserve seats, verify payments and issue tickets.</li>
                   <li>To send order confirmations, e-tickets, and event updates;</li>
                   <li>To detect and prevent fraud or unauthorized ticket resale;</li>
                   <li>To improve the Platform and understand usage;</li>
@@ -113,15 +112,19 @@ export default function Privacy() {
 
               <LegalSection id="payments" title="3. Payment Information">
                 <p>
-                  Payments are processed by our third-party payment partner. We do not store your full card number
-                  or CVV on our servers — that data is handled under the processor's own security standards.
+                  When you pay by bank or wallet transfer, we store your transaction reference and receipt image
+                  for payment review by authorized staff. If you order through WhatsApp, the details and receipt
+                  you send also pass through WhatsApp. Staff may save that receipt with your booking.
+                  Keep the amount, date, recipient and reference visible. Crop unrelated balances, other transactions
+                  and personal notifications. Never send a PIN, password, one-time code or full card details.
+                  Keep your booking link and ticket QR private. Anyone with your booking link can view your order.
                 </p>
               </LegalSection>
 
               <LegalSection id="sharing" title="4. How We Share Information">
                 <ul>
                   <li><strong style={{ color: 'var(--white)' }}>With event organizers</strong> — your name and ticket details so they can manage entry and event changes;</li>
-                  <li><strong style={{ color: 'var(--white)' }}>With service providers</strong> — payment processors, hosting, and email delivery, under contract;</li>
+                  <li><strong style={{ color: 'var(--white)' }}>With service providers</strong> — hosting, file storage, messaging and email delivery services.</li>
                   <li><strong style={{ color: 'var(--white)' }}>For legal reasons</strong> — if required by law or to protect the Platform and its users.</li>
                 </ul>
                 <p style={{ marginTop: '10px' }}>We do not sell your personal information to third parties for their own marketing.</p>
@@ -145,7 +148,7 @@ export default function Privacy() {
 
               <LegalSection id="rights" title="7. Your Rights">
                 <ul>
-                  <li>Access, review, and update your account information any time through your profile;</li>
+                  <li>Contact us to request corrections to your booking details.</li>
                   <li>Request a copy or deletion of your personal data, subject to legal retention requirements;</li>
                   <li>Opt out of marketing emails via the unsubscribe link or by contacting us.</li>
                 </ul>

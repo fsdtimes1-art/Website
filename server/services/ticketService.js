@@ -47,13 +47,8 @@ async function generateTicketsAndSendEmails({
 
   if (!tickets) {
     // ── Work out next seat number ─────────────────────────────
-    const { count } = await supabase
-      .from('tickets')
-      .select('id', { count: 'exact', head: true })
-      .eq('seat_category_id', categoryId);
-
     const prefix  = category.name.toUpperCase().replace(/\s+/g, '').substring(0, 4);
-    let   nextNum = (count || 0) + 1;
+    const nextNum = 1; // database assigns final numbers under the category lock
 
     // ── Create ticket rows ────────────────────────────────────
     const ticketRows = [];
@@ -72,9 +67,7 @@ async function generateTicketsAndSendEmails({
     }
 
     const { data: inserted, error: ticketError } = await supabase
-      .from('tickets')
-      .insert(ticketRows)
-      .select();
+      .rpc('ft_issue',{p_purchase:purchaseId,p_rows:ticketRows});
 
     if (ticketError) throw ticketError;
     tickets = inserted;
@@ -92,7 +85,7 @@ async function generateTicketsAndSendEmails({
       const clientBase = (process.env.CLIENT_URL || 'https://www.faisalabadtimes.co').replace(/\/$/, '');
       const eventSlug = String(event?.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || eventId;
       const viewBookingUrl = purchaseRow?.access_token
-        ? `${clientBase}/events/${eventSlug}?order=${purchaseId}&token=${purchaseRow.access_token}`
+        ? `${clientBase}/events/${eventSlug}#order=${purchaseId}&token=${purchaseRow.access_token}`
         : `${clientBase}/events/${eventSlug}`;
 
       const pdfBuffer = await generateTicketPDF(tickets, event, category, { isPr, orderReference });
@@ -102,6 +95,7 @@ async function generateTicketsAndSendEmails({
         eventName: event.name,
         eventDate: event.date,
         eventVenue: event.venue,
+        links: require('./eventLinks')(event),
         categoryName: category.name,
         orderReference,
         viewBookingUrl,
@@ -113,7 +107,7 @@ async function generateTicketsAndSendEmails({
         .from('purchases')
         .update({ email_status: 'sent', email_error: null })
         .eq('id', purchaseId);
-      console.log(`✅ ${tickets.length} ticket(s) generated and emailed to ${buyerEmail}`);
+      console.log(`✅ ${tickets.length} ticket(s) generated and emailed for purchase ${purchaseId}`);
     } catch (emailErr) {
       await supabase
         .from('purchases')

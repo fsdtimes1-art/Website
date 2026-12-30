@@ -1,21 +1,36 @@
+import Notifications from '../components/Notifications'
 import { useEffect, useState } from 'react'
-import { getAccessKeys, createAccessKey, revokeAccessKey } from '../lib/api'
+import { getAdminEvents, listSessions, endSession, getAccessKeys, createAccessKey, revokeAccessKey } from '../lib/api'
 
 export default function AccessKeys() {
+  const [events,setEvents]=useState([])
+  const [eventId,setEventId]=useState('')
+  const [sessions,setSessions] = useState([])
+  async function revoke(id) {
+    if (!window.confirm(id==='others'?'Sign out all other devices, including gate scanners?':'Sign out this device?')) return
+    try { await endSession(id); await load() } catch (e) { setError(e.message) }
+  }
   const [keys, setKeys]         = useState([])
   const [loading, setLoading]   = useState(true)
   const [creating, setCreating] = useState(false)
   const [label, setLabel]       = useState('')
   const [role, setRole]         = useState('admin')
-  const [neverExpires, setNeverExpires] = useState(true)
+  const [neverExpires, setNeverExpires] = useState(false)
   const [newPlainKey, setNewPlainKey]   = useState(null)
   const [error, setError]       = useState(null)
 
+  useEffect(()=>{
+    if(!newPlainKey) return
+    const timer=setTimeout(()=>setNewPlainKey(null),60000)
+    return ()=>clearTimeout(timer)
+  },[newPlainKey])
   async function load() {
     setLoading(true)
     try {
       const data = await getAccessKeys()
       setKeys(data)
+      setEvents(await getAdminEvents())
+      setSessions(await listSessions())
     } catch (err) {
       setError(err.message)
     } finally {
@@ -32,7 +47,7 @@ export default function AccessKeys() {
     setError(null)
     try {
       const res = await createAccessKey({
-        label: label.trim(),
+        label: label.trim(),eventId,
         role,
         neverExpires: role === 'admin' ? neverExpires : false,
       })
@@ -65,7 +80,7 @@ export default function AccessKeys() {
         ACCESS KEYS
       </h1>
       <p style={{ color: 'var(--gray-mid)', fontSize: '13px', marginBottom: '28px' }}>
-        Generate named Admin keys (with optional No-Timer persistent access for your personal phone/PC) and 1-hour Scanner keys for gate staff.
+        Generate named Admin keys (with optional 30-day access for your personal phone/PC) and 1-hour Scanner keys for gate staff.
       </p>
 
       {error && (
@@ -74,11 +89,12 @@ export default function AccessKeys() {
         </div>
       )}
 
+      <Notifications/>
       {newPlainKey && (
         <div style={{ background: 'rgba(34,197,94,0.1)', border: '1px solid rgba(34,197,94,0.4)', borderRadius: '12px', padding: '18px 20px', marginBottom: '24px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
             <strong style={{ color: '#4ade80', fontSize: '14px' }}>
-              ✅ Key Created for &ldquo;{newPlainKey.label}&rdquo; — Copy Now (shown only once!)
+              ✅ Key Created for &ldquo;{newPlainKey.label}&rdquo; — Copy Now (hidden after 60 seconds)
             </strong>
             <button type="button" onClick={() => setNewPlainKey(null)} style={{ background: 'transparent', border: 'none', color: 'var(--gray-mid)', cursor: 'pointer', fontSize: '14px' }}>✕</button>
           </div>
@@ -122,10 +138,13 @@ export default function AccessKeys() {
               <option value="scanner">📷 Gate Scanner (1-Hour Timer)</option>
             </select>
           </div>
+          {role==='scanner' && <select className="input" required aria-label="Scanner event" value={eventId} onChange={e=>setEventId(e.target.value)}>
+            <option value="">Choose scanner event</option>{events.map(e=><option key={e.id} value={e.id}>{e.name}</option>)}
+          </select>}
           {role === 'admin' && (
             <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '8px', padding: '10px 12px', fontSize: '12px', color: 'var(--white)' }}>
               <input type="checkbox" checked={neverExpires} onChange={e => setNeverExpires(e.target.checked)} style={{ accentColor: 'var(--gold)', width: '16px', height: '16px' }} />
-              <span>No Timer (Stay logged in)</span>
+              <span>Trust this device for 30 days</span>
             </label>
           )}
           <button type="submit" disabled={creating} className="btn-gold" style={{ padding: '11px 20px', fontSize: '13px' }}>
@@ -134,7 +153,14 @@ export default function AccessKeys() {
         </div>
       </form>
 
-      {/* Keys Table */}
+      <section className="card" style={{padding:18,marginBottom:20}}>
+        <h3>Active sessions</h3>
+        {sessions.map(s=><div key={s.session_id} style={{display:'flex',flexWrap:'wrap',gap:12,alignItems:'center',padding:'10px 0'}}>
+          <strong>{s.admin_account}</strong> {s.role} &middot; Logged in {new Date(s.created_at).toLocaleString()}
+          {s.current ? ' (this device)' : <button className="btn btn-secondary" onClick={()=>revoke(s.session_id)}>Sign out</button>}
+        </div>)}
+        {sessions.some(s=>!s.current) && <button className="btn btn-secondary" onClick={()=>revoke('others')}>Sign out all other devices</button>}
+      </section>
       <div style={{ background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.07)', borderRadius: '12px', overflow: 'hidden' }}>
         {loading ? (
           <div style={{ padding: '40px', textAlign: 'center', color: 'var(--gray-mid)' }}>Loading keys…</div>
@@ -159,19 +185,19 @@ export default function AccessKeys() {
               <tbody>
                 {keys.map(k => (
                   <tr key={k.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
-                    <td style={{ padding: '12px 16px', color: 'var(--white)', fontWeight: 600 }}>{k.label}</td>
+                    <td style={{ padding: '12px 16px', color: 'var(--white)', fontWeight: 600 }}>{k.label}{k.role==='admin' && <details><summary style={{cursor:'pointer',fontSize:11}}>Authenticator setup ID</summary><code>{k.id}</code></details>}</td>
                     <td style={{ padding: '12px 16px' }}>
                       <span style={{
                         padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700,
                         background: k.role === 'admin' ? 'rgba(245,158,11,0.14)' : 'rgba(41,220,255,0.14)',
                         color: k.role === 'admin' ? 'var(--gold)' : '#a9f4ff',
                       }}>
-                        {k.role.toUpperCase()}
+                        {k.role.toUpperCase()} {k.role==="scanner" && (events.find(e=>e.id===k.event_id)?.name || "Legacy - reissue key")}
                       </span>
                     </td>
                     <td style={{ padding: '12px 16px', fontFamily: 'monospace', color: 'var(--gray-light)' }}>{k.key_prefix}</td>
                     <td style={{ padding: '12px 16px', color: 'var(--gray-mid)', fontSize: '12px' }}>
-                      {k.role === 'scanner' ? '⏱️ 1-Hour Timer' : (k.never_expires ? '♾️ Persistent (No Timer)' : '⏱️ 12-Hour Session')}
+                      {k.role === 'scanner' ? '⏱️ 1-Hour Timer' : (k.never_expires ? '♾️ Trusted (30 days)' : '⏱️ 12-Hour Session')}
                     </td>
                     <td style={{ padding: '12px 16px' }}>
                       <span style={{ color: k.is_active ? '#4ade80' : '#f87171', fontWeight: 700, fontSize: '12px' }}>

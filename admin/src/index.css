@@ -3,7 +3,7 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
-  --font-display: 'Bebas Neue', cursive;
+  --font-display: 'Bebas Neue', 'Arial Narrow', sans-serif;
   --font-body:    'DM Sans', sans-serif;
   --gold:         #f59e0b;
   --gold-light:   #fcd34d;
@@ -79,24 +79,40 @@ select.input option { background: #1a1a1a; color: #fff; }
 
 /* ── Card ── */
 .card {
-  background: var(--black-2);
-  border: 1px solid rgba(255,255,255,0.06);
-  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(255,255,255,0.032) 0%, rgba(255,255,255,0.008) 100%), var(--black-2);
+  border: 1px solid rgba(255,255,255,0.09);
+  border-radius: 14px;
+  box-shadow: 0 10px 32px rgba(0,0,0,0.38);
+  transition: border-color 0.2s, transform 0.2s, box-shadow 0.2s;
 }
+.card:hover { border-color: rgba(255,255,255,0.14); }
+
+/* ── Badges & Pills ── */
+.btn-secondary {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  background: rgba(255,255,255,0.06); color: var(--white);
+  font-family: var(--font-body); font-size: 12px; font-weight: 600;
+  padding: 8px 14px; border: 1px solid rgba(255,255,255,0.12); border-radius: 8px;
+  cursor: pointer; transition: background 0.15s, border-color 0.15s;
+}
+.btn-secondary:hover { background: rgba(255,255,255,0.1); border-color: rgba(255,255,255,0.25); }
 
 /* ── Table ── */
-.table { width: 100%; border-collapse: collapse; }
+.table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .table th {
-  text-align: left; padding: 12px 16px;
+  position: sticky; top: 0; z-index: 2;
+  background: var(--black-2);
+  text-align: left; padding: 13px 16px;
   font-family: var(--font-body); font-size: 11px;
-  font-weight: 600; letter-spacing: 1px; text-transform: uppercase;
+  font-weight: 700; letter-spacing: 1px; text-transform: uppercase;
   color: var(--gray-mid);
-  border-bottom: 1px solid rgba(255,255,255,0.06);
+  border-bottom: 1px solid rgba(255,255,255,0.08);
 }
 .table td {
   padding: 14px 16px; font-size: 13px; color: var(--gray-light);
-  border-bottom: 1px solid rgba(255,255,255,0.04);
+  border-bottom: 1px solid rgba(255,255,255,0.05);
 }
+.table tbody tr:hover td { background: rgba(255,255,255,0.025); }
 .table tr:last-child td { border-bottom: none; }
 .table tbody tr:hover td { background: rgba(255,255,255,0.02); }
 

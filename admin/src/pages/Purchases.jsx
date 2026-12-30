@@ -1,16 +1,29 @@
+import OrderTools, {RiskAlerts} from '../components/OrderTools'
+import OrderActivity, { PaymentMatches } from '../components/OrderActivity'
+import { useLocation } from 'react-router-dom'
+import ProofReader from '../components/ProofReader'
+import BankCheck from './BankCheck'
 // admin/src/pages/Purchases.jsx
-import { useEffect, useState } from 'react'
-import { getPurchases, getAdminEvents, createManualSale, verifyWhatsappPurchase, deletePendingPurchase, exportPurchasesCSV, voidETicket, updateTicketAttendee, resendTicketEmail, downloadSeparatePurchasePdfs, reviewPurchase, fetchPurchaseProofBlob } from '../lib/api'
+import { useEffect, useRef, useState } from 'react'
+import { retryOrderAlert, getPurchases, getAdminEvents, createManualSale, verifyWhatsappPurchase, deletePendingPurchase, exportPurchasesCSV, voidETicket, updateTicketAttendee, resendTicketEmail, updatePurchaseEmail, updateTicketRefund, remindIncompleteOrders, blockBuyer, getBlocklist, unblockBuyer, downloadSeparatePurchasePdfs, reviewPurchase, fetchPurchaseProofBlob } from '../lib/api'
 
 export default function Purchases() {
+  const orderQuery = useLocation().state?.orderQuery
   const [purchases, setPurchases] = useState([])
   const [events,    setEvents]    = useState([])
   const [loading,   setLoading]   = useState(true)
   const [error,     setError]     = useState(null)
-  const [eventId,   setEventId]   = useState('')
-  const [search,    setSearch]    = useState('')
+  const [eventId,   setEventId]   = useState(()=>new URLSearchParams(window.location.search).get('event')||'')
+  const [search,    setSearch]    = useState(()=>orderQuery||new URLSearchParams(window.location.search).get('q')||'')
   const [expanded,  setExpanded]  = useState(null)
-  const [statusFilter, setStatusFilter] = useState('all') // all | whatsapp | completed
+  const [statusFilter,setStatusFilter]=useState(()=> {
+    if (orderQuery) return "search"
+    const view=new URLSearchParams(window.location.search).get('view')
+    return ['review','whatsapp','holds','issues'].includes(view)?view:'all'
+  })
+  const [waOrder,setWaOrder]=useState(null)
+  const [waError,setWaError]=useState('')
+  const latestRequest=useRef(0)
   const [verifyingId,  setVerifyingId]  = useState(null)
   const [deleteTarget, setDeleteTarget] = useState(null)
   const [deletingId,   setDeletingId]   = useState(null)
@@ -20,8 +33,12 @@ export default function Purchases() {
   const [downloadingZipId, setDownloadingZipId] = useState(null)
   const [dateFrom,     setDateFrom]     = useState('')
   const [dateTo,       setDateTo]       = useState('')
+  const [showBlocklist, setShowBlocklist] = useState(false)
+  const [blocklistRows, setBlocklistRows] = useState([])
 
   // ── Direct Transfer Review Modal state ──
+  const proofRequest = useRef(0)
+  const [checkedBank,setCheckedBank] = useState(false)
   const [reviewTarget, setReviewTarget] = useState(null)
   const [proofUrl,     setProofUrl]     = useState(null)
   const [proofLoading, setProofLoading] = useState(false)
@@ -53,12 +70,18 @@ export default function Purchases() {
     fetchPurchases()
   }, [eventId])
 
-  async function fetchPurchases() {
-    setLoading(true)
+  useEffect(()=>{
+    const timer=setInterval(()=>{if(!document.hidden && !reviewTarget && !waOrder) fetchPurchases(true)},30000)
+    return ()=>clearInterval(timer)
+  },[eventId,reviewTarget,waOrder])
+
+  async function fetchPurchases(quiet=false,filterEvent=eventId) {
+    const seq=++latestRequest.current
+    if(!quiet) setLoading(true)
     setError(null)
     try {
-      const data = await getPurchases(eventId || null)
-      setPurchases(data)
+      const data = await getPurchases(filterEvent || null)
+      if(seq===latestRequest.current) setPurchases(data)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -66,11 +89,30 @@ export default function Purchases() {
     }
   }
 
- const filtered = purchases.filter(p => {
+  const filters = [
+    ...(orderQuery ? [{key:'search',label:'All statuses'}] : []),
+    {key:'all',label:'Orders'},
+    {key:'review',label:'Review ('+purchases.filter(p=>p.status==='under_review').length+')'},
+    {key:'whatsapp',label:'WhatsApp Pending'},
+    {key:'completed',label:'Completed'},
+    {key:'risk',label:'Fraud alerts ('+purchases.filter(p=>p.risk_signals?.length || p.duplicate_image || p.duplicate_tx_ref_warning).length+')'},
+    {key:'duplicates',label:'Duplicates ('+purchases.filter(p=>p.duplicate_image || p.duplicate_tx_ref_warning).length+')'},
+    {key:'issues',label:'Delivery issues'},
+    {key:'holds',label:'Waiting for proof'},
+    {key:'closed',label:'Expired / rejected'}
+  ]
+  const filtered = purchases.filter(p => {
     if (p.added_by === 'onspot_physical' || p.status === 'event_pass') return false
+    if(statusFilter==='bank')return ['completed','under_review','correction_requested'].includes(p.status)&&p.transaction_ref?.trim().toUpperCase()===search.trim().toUpperCase()
+    if (statusFilter === 'risk' && !(p.risk_signals?.length || p.duplicate_image || p.duplicate_tx_ref_warning)) return false
+    if (statusFilter === 'duplicates' && !p.duplicate_image && !p.duplicate_tx_ref_warning) return false
     if (statusFilter === 'whatsapp'  && p.status !== 'whatsapp_pending') return false
     if (statusFilter === 'completed' && p.status !== 'completed')        return false
-    if (statusFilter === 'review' && !['awaiting_transfer', 'under_review', 'correction_requested', 'rejected', 'expired'].includes(p.status)) return false
+    if(statusFilter==='issues' && !(p.status==='completed' && (p.email_status==='failed' || (p.tickets?.length||0)<Number(p.quantity||1)))) return false
+    if(statusFilter==='review' && p.status!=='under_review') return false
+    if(statusFilter==='holds' && !['awaiting_transfer','correction_requested'].includes(p.status)) return false
+    if(statusFilter==='closed' && !['expired','rejected'].includes(p.status)) return false
+    if(statusFilter==='all' && ['awaiting_transfer','expired','rejected','correction_requested'].includes(p.status)) return false
     // Date range filter
     if (dateFrom) {
       const from = new Date(dateFrom)
@@ -85,12 +127,12 @@ export default function Purchases() {
     if (!search.trim()) return true
     const q = search.toLowerCase()
     return (
-      p.buyer_name?.toLowerCase().includes(q)      ||
+      p.id?.toLowerCase().includes(q) || p.buyer_name?.toLowerCase().includes(q)      ||
       p.buyer_email?.toLowerCase().includes(q)     ||
       p.buyer_phone?.toLowerCase().includes(q)     ||
       p.transfer_ref?.toLowerCase().includes(q)    ||
       p.transaction_ref?.toLowerCase().includes(q) ||
-      p.tickets?.some(t => t.seat_number?.toLowerCase().includes(q))
+      p.tickets?.some(t => t.id?.toLowerCase().includes(q) || t.seat_number?.toLowerCase().includes(q))
     )
   })
 
@@ -109,6 +151,8 @@ export default function Purchases() {
   }
 
   async function openReviewModal(purchase) {
+    const seq=++proofRequest.current
+    setCheckedBank(false)
     setReviewTarget(purchase)
     setReviewReason(purchase.review_reason || '')
     setReviewErr(null)
@@ -121,34 +165,42 @@ export default function Purchases() {
       setProofLoading(true)
       try {
         const blobUrl = await fetchPurchaseProofBlob(purchase.id)
+        if(seq!==proofRequest.current) return URL.revokeObjectURL(blobUrl)
         setProofUrl(blobUrl)
       } catch (err) {
-        setProofError(err.message)
+        if(seq===proofRequest.current) setProofError(err.message)
       } finally {
-        setProofLoading(false)
+        if(seq===proofRequest.current) setProofLoading(false)
       }
     }
   }
 
   function closeReviewModal() {
+    proofRequest.current++
     if (proofUrl) URL.revokeObjectURL(proofUrl)
     setProofUrl(null)
     setReviewTarget(null)
     setReviewErr(null)
   }
 
-  async function handleReviewAction(action) {
+  async function handleReviewAction(action, autoNext = false) {
     if (!reviewTarget) return
     setReviewErr(null)
     if ((action === 'request_correction' || action === 'reject') && !reviewReason.trim()) {
       setReviewErr('Please enter a reason before requesting correction or rejecting.')
       return
     }
+    const pendingList = purchases.filter(p => p.status === 'under_review' && p.id !== reviewTarget.id)
     setReviewing(true)
     try {
-      await reviewPurchase(reviewTarget.id, { action, reason: reviewReason.trim() })
-      closeReviewModal()
-      await fetchPurchases()
+      await reviewPurchase(reviewTarget.id, { action, reason: reviewReason.trim(),bankChecked:checkedBank })
+      if (autoNext && pendingList.length > 0) {
+        await fetchPurchases(true)
+        openReviewModal(pendingList[0])
+      } else {
+        closeReviewModal()
+        await fetchPurchases()
+      }
     } catch (err) {
       setReviewErr(err.message)
     } finally {
@@ -160,8 +212,16 @@ export default function Purchases() {
     .filter(p => p.status === 'completed')
     .reduce((s, p) => s + Number(p.netAmount ?? p.total_amount), 0)
 
+  const totalTicketSalesExcl = filtered
+    .filter(p => p.status === 'completed')
+    .reduce((s, p) => s + Number(p.netTicketSales ?? p.netAmount ?? p.total_amount), 0)
+
+  const totalServiceFees = filtered
+    .filter(p => p.status === 'completed')
+    .reduce((s, p) => s + Number(p.netServiceFee ?? 0), 0)
+
   const totalTickets = filtered.reduce(
-    (s, p) => s + (p.tickets?.length || 0), 0
+    (s, p) => s + (p.tickets?.filter(t=>!t.voided).length || 0), 0
   )
 
   async function handleDownloadSeparatePdfs(id, label) {
@@ -216,13 +276,18 @@ export default function Purchases() {
     }
   }
 
-  async function handleVerify(id) {
+  async function handleVerify(e) {
+    e.preventDefault()
+    const id=waOrder.id
+    const body=new FormData(e.currentTarget)
+    setWaError('')
     setVerifyingId(id)
     try {
-      await verifyWhatsappPurchase(id)
+      await verifyWhatsappPurchase(id,body)
+      setWaOrder(null)
       await fetchPurchases()
     } catch (err) {
-      alert(`Failed to verify: ${err.message}`)
+      setWaError(err.message)
     } finally {
       setVerifyingId(null)
     }
@@ -245,65 +310,167 @@ export default function Purchases() {
   }
 
   return (
-    <div style={{ padding: '36px 40px', maxWidth: '1400px' }}>
+    <div className="orders-page" style={{ padding: '36px 40px', maxWidth: '1400px' }}>
 
       {/* ── Page header ── */}
-      <div style={{ marginBottom: '32px' }}>
+      <div style={{ marginBottom: '18px' }}>
         <p style={{
           color: 'var(--gray-mid)', fontSize: '11px', fontWeight: '600',
           letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '6px',
         }}>
-          Buyers
+          Ticketing
         </p>
         <h1 style={{
           fontFamily: 'var(--font-display)', fontSize: '40px',
           letterSpacing: '3px', color: 'var(--white)', lineHeight: '1',
         }}>
-          PURCHASES
+          E-ticket orders
         </h1>
       </div>
 
-      {/* ── Summary strip ── */}
-      <div style={{
-        display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-        gap: '16px', marginBottom: '28px',
-      }}>
-        {[
-          { label: 'Total Orders',   value: filtered.length,                              icon: '🧾' },
-          { label: 'Tickets Issued', value: totalTickets,                                 icon: '🎟️' },
-          { label: 'Revenue',        value: `PKR ${totalRevenue.toLocaleString()}`,       icon: '💰', gold: true },
-        ].map((s, i) => (
-          <div key={i} style={{
-            background: 'var(--black-2)',
-            border: s.gold ? '1px solid rgba(245,158,11,0.3)' : '1px solid rgba(255,255,255,0.06)',
-            borderRadius: '10px', padding: '18px 22px',
-            display: 'flex', alignItems: 'center', gap: '14px',
-          }}>
-            <span style={{ fontSize: '24px' }}>{s.icon}</span>
-            <div>
-              <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1px', textTransform: 'uppercase' }}>
-                {s.label}
-              </p>
-              <p style={{
-                fontFamily: 'var(--font-display)', fontSize: '24px',
-                letterSpacing: '1px', color: s.gold ? 'var(--gold)' : 'var(--white)',
-              }}>
-                {s.value}
-              </p>
-            </div>
-          </div>
-        ))}
+      {statusFilter==='bank'&&<button className="btn-secondary" onClick={()=>{setStatusFilter('all');setSearch('')}}>Clear bank reference filter</button>}
+      {waOrder && <dialog ref={node=>{if(node && !node.open) node.showModal()}} onCancel={e=>{e.preventDefault();if(!verifyingId)setWaOrder(null)}}
+        style={{margin:'auto',width:'min(420px,94vw)',background:'var(--black-2)',color:'var(--white)',border:'1px solid var(--gold)',borderRadius:14,padding:24}}>
+        <form onSubmit={handleVerify} style={{display:'grid',gap:16}}>
+          <h2>WhatsApp payment</h2>
+          <p>{waOrder.buyer_name} · PKR {Number(waOrder.total_amount).toLocaleString()}<br/>{waOrder.id.slice(-10).toUpperCase()}</p>
+          <label>Transaction reference<input className="input" name="transactionRef" required minLength={3} maxLength={120}/></label>
+          <label>Payment screenshot (JPG or PNG, up to 4 MB)<input style={{width:'100%',marginTop:8}} type="file" name="screenshot" required accept="image/png,image/jpeg"/></label>
+          <label><input type="checkbox" name="bankChecked" value="true" required/> I matched the amount and reference in the receiving account.</label>
+          {waError && <p role="alert" style={{color:'#ff9898'}}>{waError}</p>}
+          <button className="btn-gold" disabled={!!verifyingId}>Verify and issue tickets</button>
+          <button className="btn-secondary" type="button" disabled={!!verifyingId} onClick={()=>setWaOrder(null)}>Cancel</button>
+        </form>
+      </dialog>}
+      {purchases.filter(p=>p.alert_status==='failed' && ['under_review','whatsapp_pending'].includes(p.status)).map(p=>
+        <p key={p.id} style={{color:'var(--gold)',marginBottom:12}}>Admin email failed for {p.transfer_ref || p.id.slice(-10).toUpperCase()} <button className="btn-secondary" onClick={async()=>{
+          try {await retryOrderAlert(p.id);await fetchPurchases(true)}catch(err){setError(err.message)}
+        }}>Retry email</button></p>)}
+      <details className="order-tools">
+        <summary>Order tools · Bank CSV, exports &amp; reminders</summary>
+      <BankCheck find={row=>{
+        setEventId('');setDateFrom('');setDateTo('');setSearch(row.key)
+        setStatusFilter('bank')
+        fetchPurchases(false, null)
+      }}/>
+<div className="export-actions">        {/* Export Excel (Full) & Client Excel (Excl. Fee) */}
+        <button
+          onClick={() => exportPurchasesCSV(filtered, events.find(e => e.id === eventId)?.name)}
+          disabled={filtered.length === 0}
+          style={{
+            background: 'transparent', border: '1px solid rgba(255,255,255,0.08)',
+            color: 'var(--gray-light)', fontSize: '12px', padding: '8px 14px',
+            borderRadius: '20px', cursor: filtered.length === 0 ? 'default' : 'pointer',
+            transition: 'all 0.15s', display: 'flex', alignItems: 'center', gap: '6px',
+            opacity: filtered.length === 0 ? 0.4 : 1,
+          }}
+          onMouseEnter={e => { if (filtered.length > 0) { e.currentTarget.style.borderColor = 'rgba(245,158,11,0.3)'; e.currentTarget.style.color = 'var(--gold)' } }}
+          onMouseLeave={e => { e.currentTarget.style.borderColor = 'rgba(255,255,255,0.08)'; e.currentTarget.style.color = 'var(--gray-light)' }}
+          title={`Export ${filtered.length} rows with full Ticket Sales + Service Fee + Gross`}
+        >
+          ⬇ Export Excel
+        </button>
+
+        <button
+          onClick={() => exportPurchasesCSV(filtered, events.find(e => e.id === eventId)?.name, null, { clientMode: true })}
+          disabled={filtered.length === 0}
+          style={{
+            background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.32)',
+            color: 'var(--gold)', fontSize: '12px', padding: '8px 14px',
+            borderRadius: '20px', cursor: filtered.length === 0 ? 'default' : 'pointer',
+            transition: 'all 0.15s', display: 'flex', alignItems: 'center', gap: '6px',
+            opacity: filtered.length === 0 ? 0.4 : 1,
+          }}
+          title="Export clean Client Settlement Excel (excludes PKR 220 service fees)"
+        >
+          📊 Client Excel (Excl. Fee)
+        </button>
+
+</div>      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+        <button
+          type="button"
+          className="btn-ghost"
+          style={{ fontSize: '12px', padding: '7px 14px' }}
+          onClick={async () => {
+            try {
+              const rows = await getBlocklist()
+              setBlocklistRows(rows || [])
+              setShowBlocklist(true)
+            } catch (err) { window.alert(err.message) }
+          }}
+        >
+          🚫 Manage Blocklist
+        </button>
+        <button
+          type="button"
+          className="btn-ghost"
+          style={{ fontSize: '12px', padding: '7px 14px' }}
+          onClick={async () => {
+            try {
+              const r = await remindIncompleteOrders(eventId || null)
+              window.alert(`Sent ${r.sent || 0} incomplete-order reminder email(s).`)
+            } catch (err) {
+              window.alert(err.message)
+            }
+          }}
+        >
+          📧 Remind Incomplete Orders
+        </button>
       </div>
 
+      </details>
+      {showBlocklist && (
+        <div onClick={() => setShowBlocklist(false)} style={{ position: 'fixed', inset: 0, zIndex: 10002, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+          <div onClick={e => e.stopPropagation()} style={{ background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: '14px', width: '100%', maxWidth: '520px', maxHeight: '80vh', overflowY: 'auto', padding: '24px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+              <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '22px', letterSpacing: '1.5px', color: 'var(--white)' }}>BLOCKED BUYERS ({blocklistRows.length})</h3>
+              <button type="button" onClick={() => setShowBlocklist(false)} style={{ background: 'none', border: 'none', color: 'var(--gray-mid)', fontSize: '18px', cursor: 'pointer' }}>✕</button>
+            </div>
+            {blocklistRows.length === 0 ? (
+              <p style={{ color: 'var(--gray-mid)', fontSize: '13px' }}>No blocked emails or phones.</p>
+            ) : (
+              <div style={{ display: 'grid', gap: '8px' }}>
+                {blocklistRows.map(b => (
+                  <div key={b.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', padding: '10px 12px', borderRadius: '8px', background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.06)' }}>
+                    <div>
+                      <strong style={{ color: 'var(--white)', fontSize: '13px' }}>{b.identifier}</strong>
+                      <p style={{ color: 'var(--gray-mid)', fontSize: '11px', marginTop: '2px' }}>{b.reason || 'Blocked'} · {b.blocked_by || 'admin'}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={async () => {
+                        try {
+                          await unblockBuyer(b.id)
+                          setBlocklistRows(prev => prev.filter(x => x.id !== b.id))
+                        } catch (err) { window.alert(err.message) }
+                      }}
+                    >
+                      Unblock
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <details className="order-summary">
+        <summary>{filtered.length} orders · {totalTickets} active tickets <span>Net gross · PKR {totalRevenue.toLocaleString()}</span></summary>
+        <div>Ticket sales excluding fees <strong>PKR {totalTicketSalesExcl.toLocaleString()}</strong> · Service fees <strong>PKR {totalServiceFees.toLocaleString()}</strong></div>
+      </details>
+
       {/* ── Status filter tabs ── */}
-      <div style={{ display: 'flex', gap: '6px', marginBottom: '12px', flexWrap: 'wrap' }}>
-        {[
-          { key: 'all',       label: 'All'             },
-          { key: 'review',    label: 'Payment Review'  },
-          { key: 'whatsapp',  label: 'WhatsApp Pending' },
-          { key: 'completed', label: 'Completed'        },
-        ].map(f => (
+      <div className="order-tabs" style={{ display: 'flex', gap: '6px', marginBottom: '12px', flexWrap: 'wrap' }}>
+        <select className="input mobile-order-filter" aria-label="Order status" value={statusFilter} onChange={e=>setStatusFilter(e.target.value)}>
+          {statusFilter==='bank' && <option value="bank">Bank reference</option>}
+          {filters.map(f=><option key={f.key} value={f.key}>{f.label}</option>)}
+        </select>
+        {filters.map(f => (
           <button
+            data-queue={f.key}
+            aria-pressed={statusFilter === f.key}
             key={f.key}
             onClick={() => setStatusFilter(f.key)}
             style={{
@@ -322,7 +489,10 @@ export default function Purchases() {
         ))}
       </div>
 
+      <p style={{fontSize:12,color:'var(--gray-mid)',marginBottom:16}}>{statusFilter==='risk' ? 'Choose All Events to check patterns across events. Verify each alert manually.' : statusFilter==='duplicates' ? 'Possible matches by reference or identical proof. Select All Events to compare across events.' : 'Updates every 30 seconds. Select Details for activity and actions.'}</p>
       {/* ── Date range filter ── */}
+      <details className="order-dates">
+        <summary>Filter by date {dateFrom || dateTo ? (dateFrom || 'Start') + ' to ' + (dateTo || 'Today') : ''}</summary>
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
         <span style={{ color: 'var(--gray-mid)', fontSize: '11px', fontWeight: '700', letterSpacing: '1px', textTransform: 'uppercase' }}>Date:</span>
         <input
@@ -376,12 +546,14 @@ export default function Purchases() {
         )}
       </div>
 
+      </details>
       {/* ── Filters ── */}
       <div style={{
         display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap', alignItems: 'center',
       }}>
         {/* Event filter */}
         <select
+          aria-label="Filter orders by event"
           value={eventId}
           onChange={e => setEventId(e.target.value)}
           className="input"
@@ -403,6 +575,7 @@ export default function Purchases() {
           </span>
           <input
             className="input"
+            aria-label="Search orders"
             placeholder="Search name, email, phone, seat…"
             value={search}
             onChange={e => setSearch(e.target.value)}
@@ -427,27 +600,9 @@ export default function Purchases() {
           + Add Sale
         </button>
 
-        {/* Export CSV */}
-        <button
-          onClick={() => exportPurchasesCSV(filtered)}
-          disabled={filtered.length === 0}
-          style={{
-            background: 'transparent', border: '1px solid rgba(255,255,255,0.08)',
-            color: 'var(--gray-light)', fontSize: '12px', padding: '8px 14px',
-            borderRadius: '20px', cursor: filtered.length === 0 ? 'default' : 'pointer',
-            transition: 'all 0.15s', display: 'flex', alignItems: 'center', gap: '6px',
-            opacity: filtered.length === 0 ? 0.4 : 1,
-          }}
-          onMouseEnter={e => { if (filtered.length > 0) { e.currentTarget.style.borderColor = 'rgba(245,158,11,0.3)'; e.currentTarget.style.color = 'var(--gold)' } }}
-          onMouseLeave={e => { e.currentTarget.style.borderColor = 'rgba(255,255,255,0.08)'; e.currentTarget.style.color = 'var(--gray-light)' }}
-          title={`Export ${filtered.length} rows to CSV`}
-        >
-          ⬇ Export CSV
-        </button>
-
         {/* Refresh */}
         <button
-          onClick={fetchPurchases}
+          onClick={()=>fetchPurchases()}
           style={{
             background: 'transparent', border: '1px solid rgba(255,255,255,0.08)',
             color: 'var(--gray-mid)', fontSize: '12px', padding: '8px 14px',
@@ -486,7 +641,7 @@ export default function Purchases() {
             fontFamily: 'var(--font-display)', fontSize: '16px',
             letterSpacing: '2px', color: 'var(--white)',
           }}>
-            ALL PURCHASES
+            {statusFilter === "duplicates" ? "POSSIBLE DUPLICATES" : "ORDERS"}
           </p>
           <span style={{ color: 'var(--gray-mid)', fontSize: '12px' }}>
             {filtered.length} order{filtered.length !== 1 ? 's' : ''}
@@ -522,10 +677,11 @@ export default function Purchases() {
                   <PurchaseRow
                     key={p.id}
                     purchase={p}
+                    onReversed={async()=>{setStatusFilter('review');setExpanded(null);await fetchPurchases(true)}}
                     expanded={expanded === p.id}
                     onToggle={() => setExpanded(prev => prev === p.id ? null : p.id)}
                     displayAmount={getDisplayAmount(p)}
-                    onVerify={() => handleVerify(p.id)}
+                    onVerify={() => {setWaError('');setWaOrder(p)}}
                     verifying={verifyingId === p.id}
                     onDelete={() => setDeleteTarget(p)}
                     deleting={deletingId === p.id}
@@ -535,14 +691,16 @@ export default function Purchases() {
                     onReview={() => openReviewModal(p)}
                     onDownloadSeparatePdfs={() => handleDownloadSeparatePdfs(p.id, p.buyer_name)}
                     downloadingZip={downloadingZipId === p.id}
-                    onVoidTicket={async (ticketId, seatNumber, releaseSeat = false) => {
-                      const msg = releaseSeat
+                    onVoidTicket={async (ticketId, seatNumber, releaseSeat = false, allowScanned = false) => {
+                      const msg = allowScanned
+                        ? `Mark scanned ticket ${seatNumber} as TRIAL / VOID${releaseSeat ? ' and release 1 seat back to capacity' : ''}? It will be deducted from total revenue and net ticket count.`
+                        : releaseSeat
                         ? `Void ticket ${seatNumber} AND release 1 seat back to inventory so it can be resold? This cannot be undone.`
                         : `Void ticket ${seatNumber}? The holder will not be able to enter. This cannot be undone.`
                       if (!window.confirm(msg)) return
                       setVoidingTicketId(ticketId)
                       try {
-                        await voidETicket(ticketId, releaseSeat)
+                        await voidETicket(ticketId, releaseSeat, allowScanned)
                         await fetchPurchases()
                       } catch (err) {
                         alert(`Failed to void ticket: ${err.message}`)
@@ -580,7 +738,7 @@ export default function Purchases() {
             display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px',
           }}
         >
-          <div
+          <div className="payment-review-panel"
             onClick={e => e.stopPropagation()}
             style={{
               background: 'var(--black-2)', border: '1px solid rgba(245,158,11,0.35)',
@@ -597,17 +755,40 @@ export default function Purchases() {
                   {reviewTarget.transfer_ref || reviewTarget.id.slice(-8).toUpperCase()}
                 </h2>
               </div>
-              <button
-                type="button"
-                onClick={closeReviewModal}
-                style={{ background: 'transparent', border: 'none', color: 'var(--gray-mid)', fontSize: '20px', cursor: 'pointer' }}
-              >
-                ✕
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                {(() => {
+                  const queue = purchases.filter(p => p.status === 'under_review')
+                  const idx = queue.findIndex(p => p.id === reviewTarget.id)
+                  const nextItem = queue.find(p => p.id !== reviewTarget.id)
+                  return queue.length > 0 ? (
+                    <>
+                      <span style={{ fontSize: '11px', color: 'var(--gray-light)', background: 'rgba(255,255,255,0.06)', padding: '4px 9px', borderRadius: '12px' }}>
+                        {idx >= 0 ? `${idx + 1} of ${queue.length} pending` : `${queue.length} pending`}
+                      </span>
+                      {nextItem && (
+                        <button
+                          type="button"
+                          onClick={() => openReviewModal(nextItem)}
+                          style={{ background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.16)', color: '#fff', fontSize: '11px', padding: '5px 10px', borderRadius: '8px', cursor: 'pointer' }}
+                        >
+                          Next →
+                        </button>
+                      )}
+                    </>
+                  ) : null
+                })()}
+                <button
+                  type="button"
+                  onClick={closeReviewModal}
+                  style={{ background: 'transparent', border: 'none', color: 'var(--gray-mid)', fontSize: '20px', cursor: 'pointer' }}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
 
             {/* Warnings */}
-            {(reviewTarget.duplicate_tx_ref_warning || reviewTarget.is_overdue || reviewTarget.late_submission) && (
+            {(reviewTarget.duplicate_image || reviewTarget.duplicate_tx_ref_warning || reviewTarget.is_overdue || reviewTarget.late_submission) && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '16px' }}>
                 {reviewTarget.duplicate_tx_ref_warning && (
                   <div style={{ background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.35)', color: '#fca5a5', padding: '10px 12px', borderRadius: '8px', fontSize: '12px' }}>
@@ -621,11 +802,33 @@ export default function Purchases() {
                 )}
                 {reviewTarget.late_submission && (
                   <div style={{ background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.35)', color: 'var(--gold)', padding: '10px 12px', borderRadius: '8px', fontSize: '12px' }}>
-                    ⚠️ <strong>Late Proof Submission:</strong> Proof was submitted after initial hold expiry. Seat availability will be re-checked on approval.
+                    ⚠️ <strong>Late Proof Submission:</strong> Proof was submitted after initial hold expiry. Seats were checked again at submission.
                   </div>
                 )}
               </div>
             )}
+
+            {/* Event & Ticket Details Banner */}
+            <div style={{ background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.28)', borderRadius: '10px', padding: '12px 14px', marginBottom: '12px', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '10px' }}>
+              <div>
+                <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '700', textTransform: 'uppercase' }}>Event</p>
+                <p style={{ color: 'var(--white)', fontSize: '13.5px', fontWeight: '700', marginTop: '3px' }}>{reviewTarget.events?.name || '—'}</p>
+                {reviewTarget.events?.date && (
+                  <p style={{ color: 'var(--gray-mid)', fontSize: '11px', marginTop: '2px' }}>
+                    {new Date(reviewTarget.events.date).toLocaleString('en-PK', { timeZone: 'Asia/Karachi', dateStyle: 'medium', timeStyle: 'short' })}
+                  </p>
+                )}
+              </div>
+              <div>
+                <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '700', textTransform: 'uppercase' }}>Ticket Type &amp; Qty</p>
+                <p style={{ color: 'var(--gold)', fontSize: '13.5px', fontWeight: '700', marginTop: '3px' }}>
+                  {reviewTarget.seat_categories?.name || reviewTarget.tickets?.[0]?.seat_categories?.name || 'General'} &times; {reviewTarget.quantity || 1}
+                </p>
+                {reviewTarget.events?.venue && (
+                  <p style={{ color: 'var(--gray-mid)', fontSize: '11px', marginTop: '2px' }}>{reviewTarget.events.venue}</p>
+                )}
+              </div>
+            </div>
 
             {/* Order & Receiving Account Snapshot */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '18px' }}>
@@ -655,6 +858,9 @@ export default function Purchases() {
               </div>
             </div>
 
+            {reviewTarget.duplicate_image && <p role="alert" style={{color:'#ffbe68'}}>This image also appears on another order. Match the original transaction before approval.</p>}
+            <RiskAlerts order={reviewTarget}/>
+            <PaymentMatches order={reviewTarget}/>
             {/* Private Proof Screenshot */}
             <div style={{ background: 'var(--black-3)', borderRadius: '10px', padding: '14px', marginBottom: '18px' }}>
               <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '700', textTransform: 'uppercase', marginBottom: '10px' }}>
@@ -665,7 +871,7 @@ export default function Purchases() {
               ) : proofError ? (
                 <p style={{ color: '#f87171', fontSize: '13px' }}>⚠️ {proofError}</p>
               ) : proofUrl ? (
-                <img src={proofUrl} alt="Payment proof" style={{ maxWidth: '100%', maxHeight: '320px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.1)' }} />
+                <><ProofReader key={proofUrl} src={proofUrl} order={reviewTarget}/><img src={proofUrl} alt="Payment proof" style={{ maxWidth: '100%', maxHeight: '320px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.1)' }} /></>
               ) : (
                 <p style={{ color: 'var(--gray-dark)', fontSize: '13px' }}>No screenshot uploaded yet.</p>
               )}
@@ -717,6 +923,9 @@ export default function Purchases() {
                   />
                 </div>
 
+                {reviewTarget.status==='under_review' && <label style={{display:'block',marginBottom:12}}>
+                  <input type="checkbox" checked={checkedBank} onChange={e=>setCheckedBank(e.target.checked)} /> I matched the amount and reference against the receiving account.
+                </label>}
                 {reviewErr && (
                   <div style={{ background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.35)', color: '#f87171', padding: '10px 12px', borderRadius: '8px', fontSize: '12px', marginBottom: '12px' }}>
                     ⚠️ {reviewErr}
@@ -726,15 +935,28 @@ export default function Purchases() {
                 <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    disabled={reviewing}
-                    onClick={() => handleReviewAction('approve')}
+                    disabled={reviewing || !proofUrl || !checkedBank || reviewTarget.status!=='under_review'}
+                    onClick={() => handleReviewAction('approve', false)}
                     style={{
-                      flex: 1.4, background: '#22c55e', border: 'none', color: '#000',
+                      flex: 1.2, background: '#22c55e', border: 'none', color: '#000',
                       fontWeight: '700', fontSize: '13px', padding: '11px', borderRadius: '8px', cursor: reviewing ? 'not-allowed' : 'pointer',
                     }}
                   >
-                    {reviewing ? 'Processing…' : '✓ Approve & Issue Tickets'}
+                    {reviewing ? 'Processing…' : '✓ Approve'}
                   </button>
+                  {purchases.filter(p => p.status === 'under_review' && p.id !== reviewTarget.id).length > 0 && (
+                    <button
+                      type="button"
+                      disabled={reviewing || !proofUrl || !checkedBank || reviewTarget.status!=='under_review'}
+                      onClick={() => handleReviewAction('approve', true)}
+                      style={{
+                        flex: 1.4, background: '#16a34a', border: '1px solid #4ade80', color: '#fff',
+                        fontWeight: '700', fontSize: '12px', padding: '11px', borderRadius: '8px', cursor: reviewing ? 'not-allowed' : 'pointer',
+                      }}
+                    >
+                      ✓ Approve &amp; Next →
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={reviewing}
@@ -953,7 +1175,7 @@ export default function Purchases() {
                   <span>
                     <strong style={{ color: '#a9f4ff' }}>PR / Complimentary Ticket (PKR 0)</strong>
                     <span style={{ display: 'block', color: 'var(--gray-mid)', fontSize: '11px' }}>
-                      Prints PKR 0 (PR) on PDF &amp; excludes from paid sales dashboard totals
+                      Checked tickets are free. Otherwise the category price counts toward sales.
                     </span>
                   </span>
                 </label>
@@ -1054,25 +1276,22 @@ export default function Purchases() {
 
 function getDisplayAmount(p) {
   if (p.added_by === 'pr_comp') return 0
-  if (p.added_by === 'admin2') {
-    const tickets = p.tickets || []
-    const price = tickets[0]?.seat_categories?.price || 0
-    return price * tickets.length
-  }
+
   return Number(p.total_amount)
 }
 
-function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify, verifying, onDelete, deleting, onResend, resending, resendOk, onReview, onDownloadSeparatePdfs, downloadingZip, onVoidTicket, onEditAttendee, voidingTicketId }) {
+function PurchaseRow({ purchase: p, onReversed, expanded, onToggle, displayAmount, onVerify, verifying, onDelete, deleting, onResend, resending, resendOk, onReview, onDownloadSeparatePdfs, downloadingZip, onVoidTicket, onEditAttendee, voidingTicketId }) {
     const tickets = p.tickets || []
   const scanned = tickets.filter(t => t.scanned).length
-  const voided  = tickets.filter(t => t.voided).length
-  // Allow delete on ALL statuses — server will guard against deleting scanned-at-gate tickets
-  const canDelete = !tickets.some(t => t.scanned)
+  const voided  = tickets.filter(t => t.voided && !t.ft_suspended).length
+  // Preserve completed sales for reconciliation.
+  const canDelete = p.status !== "completed" && !tickets.some(t => t.scanned)
 
-  const formattedDate = new Date(p.created_at).toLocaleDateString('en-PK', {
+  const hasDate = Boolean(p.created_at) && Number.isFinite(Date.parse(p.created_at))
+  const formattedDate = !hasDate ? 'Date unavailable' : new Date(p.created_at).toLocaleDateString('en-PK', {
     day: 'numeric', month: 'short', year: 'numeric',
   })
-  const formattedTime = new Date(p.created_at).toLocaleTimeString('en-PK', {
+  const formattedTime = !hasDate ? '' : new Date(p.created_at).toLocaleTimeString('en-PK', {
     hour: '2-digit', minute: '2-digit',
   })
 
@@ -1085,9 +1304,24 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
       <tr style={{ cursor: 'pointer' }} onClick={onToggle}>
         {/* Buyer */}
         <td style={{ minWidth: '200px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '3px' }}>
+            <span style={{
+              fontFamily: 'monospace', fontSize: '11px', fontWeight: '700',
+              color: 'var(--gold)', background: 'rgba(245,158,11,0.1)',
+              border: '1px solid rgba(245,158,11,0.28)', borderRadius: '6px', padding: '1px 6px',
+            }}>
+              #{p.transfer_ref || p.id.slice(-8).toUpperCase()}
+            </span>
+            {expanded && p.transaction_ref && (
+              <span style={{ fontFamily: 'monospace', fontSize: '10px', color: 'var(--gray-mid)' }}>
+                TID: {p.transaction_ref}
+              </span>
+            )}
+          </div>
           <p style={{ color: 'var(--white)', fontSize: '14px', fontWeight: '500' }}>
             {p.buyer_name}
           </p>
+          {expanded && <>
           <p style={{ color: 'var(--gray-mid)', fontSize: '12px', marginTop: '2px' }}>
             {p.buyer_email}
           </p>
@@ -1114,6 +1348,7 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
               )}
             </div>
           )}
+          </>}
         </td>
 
         {/* Event */}
@@ -1174,16 +1409,19 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
             {p.status === 'whatsapp_pending' ? 'WHATSAPP PENDING' : (p.status?.replace(/_/g, ' ').toUpperCase() || 'UNKNOWN')}
           </span>
 
-          {(p.duplicate_tx_ref_warning || p.is_overdue || p.email_status === 'failed' || p.added_by === 'pr_comp') && (
+          {!!p.risk_signals?.length && <p className="proof-flag">Check buyer activity</p>}
+          {tickets.some(t=>t.ft_suspended) && <p className="proof-flag">Approval reversed</p>}
+          {(p.duplicate_image || p.duplicate_tx_ref_warning || p.is_overdue || p.email_status === 'failed' || p.added_by === 'pr_comp') && (
             <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '4px' }}>
               {p.added_by === 'pr_comp' && (
                 <span style={{ background: 'rgba(41,220,255,0.14)', color: '#a9f4ff', fontSize: '9px', fontWeight: '700', padding: '2px 6px', borderRadius: '8px' }}>
                   PR / COMP (PKR 0)
                 </span>
               )}
+              {p.duplicate_image && <span className="proof-flag">Same proof</span>}
               {p.duplicate_tx_ref_warning && (
                 <span style={{ background: 'rgba(239,68,68,0.15)', color: '#f87171', fontSize: '9px', fontWeight: '700', padding: '2px 6px', borderRadius: '8px' }}>
-                  DUP TX REF
+                  Same reference
                 </span>
               )}
               {p.is_overdue && (
@@ -1215,6 +1453,23 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
             </button>
           )}
 
+          {expanded && p.status === 'completed' && p.proof_storage_path && (
+            <button
+              onClick={e => { e.stopPropagation(); onReview() }}
+              title="View payment screenshot for this order"
+              style={{
+                display: 'block', marginTop: '6px',
+                background: 'rgba(255,255,255,0.06)',
+                border: '1px solid rgba(255,255,255,0.18)',
+                color: 'var(--white)',
+                fontSize: '10px', fontWeight: '600',
+                padding: '4px 10px', borderRadius: '14px', cursor: 'pointer',
+              }}
+            >
+              🖼️ View Proof
+            </button>
+          )}
+
           {p.status === 'whatsapp_pending' && (
             <button
               onClick={e => { e.stopPropagation(); onVerify() }}
@@ -1227,10 +1482,45 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
                 cursor: verifying ? 'not-allowed' : 'pointer',
               }}
             >
-              {verifying ? 'Verifying…' : '✓ Verify Payment'}
+              {verifying ? 'Verifying…' : 'Attach proof'}
             </button>
           )}
 
+
+        </td>
+
+        {/* Row actions */}
+        <td style={{ minWidth: '40px', textAlign: 'center' }}>
+          {expanded && canDelete && (
+            <button
+              type="button"
+              onClick={e => { e.stopPropagation(); onDelete() }}
+              disabled={deleting}
+              title="Delete unverified pending purchase"
+              style={{
+                background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.28)',
+                color: '#f87171', fontSize: '11px', fontWeight: '700', padding: '5px 9px',
+                borderRadius: '14px', cursor: deleting ? 'not-allowed' : 'pointer', marginRight: '9px',
+              }}
+            >
+              {deleting ? 'Deleting…' : 'Delete'}
+            </button>
+          )}
+          <button className="order-detail-toggle" aria-expanded={expanded} onClick={e=>{e.stopPropagation();onToggle()}}>{expanded?'Close':'Details'}</button>
+          <span style={{
+            color: 'var(--gray-mid)', fontSize: '14px',
+            transition: 'transform 0.2s',
+            display: 'inline-block',
+            transform: expanded ? 'rotate(180deg)' : 'rotate(0deg)',
+          }}>
+            ▾
+          </span>
+        </td>
+      </tr>
+
+      {expanded && <tr><td colSpan={7}><OrderActivity order={p}/>
+          <OrderTools order={p} onChange={onReversed}/>
+          <div className="extra-actions">
           {p.status === 'completed' && (
             <button
               onClick={e => { e.stopPropagation(); onResend() }}
@@ -1248,6 +1538,35 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
               }}
             >
               {resending ? '📧 Sending…' : resendOk ? '✓ Sent!' : '📧 Resend Tickets'}
+            </button>
+          )}
+
+          {p.status === 'completed' && (
+            <button
+              onClick={async e => {
+                e.stopPropagation()
+                const next = window.prompt(`Update buyer email for ${p.buyer_name} & resend tickets:`, p.buyer_email || '')
+                if (!next || next.trim().toLowerCase() === (p.buyer_email || '').toLowerCase()) return
+                try {
+                  await updatePurchaseEmail(p.id, next.trim())
+                  window.alert(`Updated email to ${next.trim()} and resent tickets.`)
+                  window.location.reload()
+                } catch (err) {
+                  window.alert(err.message)
+                }
+              }}
+              title="Fix buyer email typo & resend tickets"
+              style={{
+                display: 'block', marginTop: '5px',
+                background: 'transparent',
+                border: '1px solid rgba(255,255,255,0.15)',
+                color: 'var(--gray-light)',
+                fontSize: '10px', fontWeight: '600',
+                padding: '4px 10px', borderRadius: '14px',
+                cursor: 'pointer',
+              }}
+            >
+              ✏️ Fix Email &amp; Resend
             </button>
           )}
 
@@ -1272,52 +1591,48 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
           )}
 
           {p.status === 'completed' && waPhone && (
-            <a
-              href={`https://wa.me/${waPhone}?text=${encodeURIComponent(`Hi ${p.buyer_name}, your tickets are confirmed! ✓ Order Ref: ${p.id.slice(-8).toUpperCase()}`)}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={e => e.stopPropagation()}
-              style={{
-                display: 'block', marginTop: '5px',
-                background: 'rgba(37,211,102,0.1)', border: '1px solid rgba(37,211,102,0.3)',
-                color: '#25D366', fontSize: '10px', fontWeight: '600',
-                padding: '4px 10px', borderRadius: '14px', textDecoration: 'none',
-                textAlign: 'center',
-              }}
-            >
-              📲 Message Buyer
-            </a>
+            <>
+              <a
+                href={`https://wa.me/${waPhone}?text=${encodeURIComponent(`Hi ${p.buyer_name}, your tickets for ${p.events?.name || 'Faisalabad Times'} are confirmed! ✓ Booking Ref: ${p.transfer_ref || p.id.slice(-8).toUpperCase()}${p.access_token ? `\nOpen your tickets: https://www.faisalabadtimes.co/events/${p.event_id}#order=${p.id}&token=${p.access_token}` : ''}`)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={e => e.stopPropagation()}
+                style={{
+                  display: 'block', marginTop: '5px',
+                  background: 'rgba(37,211,102,0.1)', border: '1px solid rgba(37,211,102,0.3)',
+                  color: '#25D366', fontSize: '10px', fontWeight: '600',
+                  padding: '4px 10px', borderRadius: '14px', textDecoration: 'none',
+                  textAlign: 'center',
+                }}
+              >
+                📲 Send Ticket Link
+              </a>
+            </>
           )}
-        </td>
-
-        {/* Row actions */}
-        <td style={{ minWidth: '40px', textAlign: 'center' }}>
-          {canDelete && (
-            <button
-              type="button"
-              onClick={e => { e.stopPropagation(); onDelete() }}
-              disabled={deleting}
-              title="Delete unverified pending purchase"
-              style={{
-                background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.28)',
-                color: '#f87171', fontSize: '11px', fontWeight: '700', padding: '5px 9px',
-                borderRadius: '14px', cursor: deleting ? 'not-allowed' : 'pointer', marginRight: '9px',
-              }}
-            >
-              {deleting ? 'Deleting…' : 'Delete'}
-            </button>
-          )}
-          <span style={{
-            color: 'var(--gray-mid)', fontSize: '14px',
-            transition: 'transform 0.2s',
-            display: 'inline-block',
-            transform: expanded ? 'rotate(180deg)' : 'rotate(0deg)',
-          }}>
-            ▾
-          </span>
-        </td>
-      </tr>
-
+          <button
+            type="button"
+            onClick={async e => {
+              e.stopPropagation()
+              const target = p.buyer_email || p.buyer_phone
+              if (!target) return
+              const reason = window.prompt(`Block ${target} from placing future bookings? Reason:`, 'Repeated invalid payment proof')
+              if (reason === null) return
+              try {
+                await blockBuyer(target, reason)
+                window.alert(`Blocked ${target}.`)
+              } catch (err) { window.alert(err.message) }
+            }}
+            style={{
+              display: 'block', marginTop: '5px',
+              background: 'transparent', border: '1px solid rgba(239,68,68,0.25)',
+              color: '#fca5a5', fontSize: '10px', fontWeight: '600',
+              padding: '3px 10px', borderRadius: '14px', cursor: 'pointer',
+            }}
+          >
+            🚫 Block Buyer
+          </button>
+          </div>
+        </td></tr>}
       {/* ── Expanded ticket rows ── */}
       {expanded && tickets.length > 0 && (
         <tr>
@@ -1362,20 +1677,69 @@ function PurchaseRow({ purchase: p, expanded, onToggle, displayAmount, onVerify,
                       )}
 
                       {/* Status badge */}
-                      {t.voided ? (
-                        <p style={{
-                          color: '#f87171', fontSize: '10px', fontWeight: '700',
-                          letterSpacing: '0.5px', marginTop: '4px',
-                        }}>
-                          ✕ VOIDED
-                        </p>
+                      {t.ft_suspended ? <p className="proof-flag">Disabled after reversal</p> : t.voided ? (
+                        <div>
+                          <p style={{
+                            color: '#f87171', fontSize: '10px', fontWeight: '700',
+                            letterSpacing: '0.5px', marginTop: '4px',
+                          }}>
+                            ✕ VOIDED · {t.refund_status === 'refunded' ? `REFUNDED${t.refund_ref ? ` (${t.refund_ref})` : ''}` : t.refund_status === 'pending' ? 'REFUND PENDING' : 'NO REFUND RECORDED'}
+                          </p>
+                          {t.refund_status !== 'refunded' && (
+                            <button
+                              type="button"
+                              onClick={async e => {
+                                e.stopPropagation()
+                                const ref = window.prompt('Enter refund reference (e.g. JazzCash TID) or leave blank:', '')
+                                if (ref === null) return
+                                try {
+                                  await updateTicketRefund(t.id, 'refunded', ref)
+                                  window.location.reload()
+                                } catch (err) { window.alert(err.message) }
+                              }}
+                              style={{ marginTop: '4px', background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.16)', color: '#d1d5db', fontSize: '10px', padding: '2px 7px', borderRadius: '6px', cursor: 'pointer' }}
+                            >
+                              Mark Refunded
+                            </button>
+                          )}
+                        </div>
                       ) : t.scanned ? (
-                        <p style={{
-                          color: '#4ade80', fontSize: '10px', fontWeight: '700',
-                          letterSpacing: '0.5px', marginTop: '4px',
-                        }}>
-                          ✓ SCANNED
-                        </p>
+                        <div>
+                          <p style={{
+                            color: '#4ade80', fontSize: '10px', fontWeight: '700',
+                            letterSpacing: '0.5px', marginTop: '4px',
+                          }}>
+                            ✓ SCANNED
+                          </p>
+                          <div style={{ display: 'flex', gap: '6px', marginTop: '8px', flexWrap: 'wrap' }}>
+                            <button
+                              onClick={e => { e.stopPropagation(); onVoidTicket(t.id, t.seat_number, false, true) }}
+                              disabled={isVoiding}
+                              title="Mark scanned ticket as trial/void so it is deducted from net revenue and ticket counts"
+                              style={{
+                                background: 'rgba(245,158,11,0.12)',
+                                border: '1px solid rgba(245,158,11,0.35)',
+                                color: 'var(--gold)', fontSize: '10px', fontWeight: '700',
+                                padding: '4px 9px', borderRadius: '12px', cursor: isVoiding ? 'not-allowed' : 'pointer',
+                              }}
+                            >
+                              {isVoiding ? 'Voiding…' : '🧪 Mark Trial / Void'}
+                            </button>
+                            <button
+                              onClick={e => { e.stopPropagation(); onVoidTicket(t.id, t.seat_number, true, true) }}
+                              disabled={isVoiding}
+                              title="Void scanned trial ticket and release 1 seat back to capacity"
+                              style={{
+                                background: 'rgba(59,130,246,0.12)',
+                                border: '1px solid rgba(59,130,246,0.35)',
+                                color: '#93c5fd', fontSize: '10px', fontWeight: '700',
+                                padding: '4px 9px', borderRadius: '12px', cursor: isVoiding ? 'not-allowed' : 'pointer',
+                              }}
+                            >
+                              ↺ Void &amp; Release
+                            </button>
+                          </div>
+                        </div>
                       ) : (
                         <>
                           <p style={{

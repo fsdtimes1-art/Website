@@ -1,5 +1,5 @@
 require('dotenv').config();
-require('./services/reminderScheduler');
+const {maintenance,reminders}=require('./services/reminderScheduler');
 const express = require('express');
 const cors    = require('cors');
 
@@ -12,45 +12,40 @@ const physicalTicketsRouter = require('./routes/physicalTickets');
 const { adminAuth, requireAdmin } = require('./lib/auth');
 
 const app = express();
+// Keep internal errors, credentials and database details out of HTTP responses.
+app.use((req,res,next)=>{
+  const json=res.json.bind(res);
+  res.json=body=>{
+    if(res.statusCode===500) return json({error:'The request could not be completed. Check the order status before retrying.'});
+    return json(body);
+  };
+  next();
+});
 app.disable('x-powered-by');
-app.use((_req, res, next) => {
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/tickets')) res.set('Cache-Control','no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   next();
 });
 
-// Allow requests from both client and admin frontends
-const allowedOrigins = [
-  'https://faisalabadtimes.vercel.app',
-  'https://www.faisalabadtimes.co',
-  'https://faisalabadtimes.co',           // ← apex domain (no www)
-  'https://faisalabadtimes-admin.vercel.app',
-  process.env.CLIENT_URL,
-  process.env.ADMIN_URL,
-  'http://localhost:5173',
-  'http://localhost:5174',
-].filter(Boolean);
-
-// The separate admin Vercel project uses branch-specific Preview URLs.
-// Keep this narrowly scoped to that project so public or unrelated Vercel sites stay blocked.
-const isTrustedAdminPreviewOrigin = (origin) =>
-  /^https:\/\/website-git-[a-z0-9-]+-fsdtimes1-3083s-projects\.vercel\.app$/.test(origin);
-
-app.use(cors({
-  origin: (origin, callback) => {
-    // Allow requests with no origin (mobile apps, curl, Postman)
-    if (!origin) return callback(null, true);
-    if (allowedOrigins.includes(origin) || isTrustedAdminPreviewOrigin(origin)) return callback(null, true);
-    callback(new Error(`CORS blocked: ${origin}`));
-  },
-  credentials: true,
-methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-key'],
-}));
-
-// Handle preflight requests for all routes
-app.options('*', cors());
+// No wildcard preview origins for authenticated operations.
+const local=process.env.NODE_ENV!=='production' || process.env.TEST_MODE==='true';
+const origins=values=>new Set(values.filter(Boolean).map(v=>new URL(v).origin));
+const adminOrigins=origins(['https://faisalabadtimes-admin.vercel.app',process.env.ADMIN_URL,process.env.API_URL,
+  local && 'http://localhost:5174',local && 'http://127.0.0.1:5174']);
+const publicOrigins=origins([...adminOrigins,'https://faisalabadtimes.vercel.app','https://www.faisalabadtimes.co',
+  'https://faisalabadtimes.co',process.env.CLIENT_URL,local && 'http://localhost:5173',local && 'http://127.0.0.1:5173']);
+app.use((req,res,next)=>{
+  const origin=req.get('origin');
+  const privileged=/^\/api\/(admin|tickets\/verify)(\/|$)/i.test(req.path);
+  if (origin && !(privileged?adminOrigins:publicOrigins).has(origin))
+    return res.status(403).json({error:'Origin not allowed'});
+  next();
+});
+app.use(cors({origin:true,credentials:true,methods:['GET','POST','PUT','PATCH','DELETE','OPTIONS'],
+  allowedHeaders:['Content-Type','Authorization','x-admin-key']}));
 
 // Raw body for Lemon Squeezy webhook signature verification
 // Must come BEFORE express.json()
@@ -58,9 +53,22 @@ app.use('/api/payments/webhook', express.raw({ type: 'application/json' }));
 
 app.use(express.json());
 
+app.get('/api/jobs/daily', async (req,res)=>{
+  res.set('Cache-Control','no-store');
+  const secret=process.env.CRON_SECRET;
+  if (!secret || req.headers.authorization!=='Bearer '+secret) return res.sendStatus(401);
+  try {
+    const expired=await maintenance();
+    const result=await reminders();
+    res.status(result.failed ? 503 : 200).json({expired,...result});
+  } catch { res.status(503).json({error:'Daily maintenance failed'}); }
+});
+
 // Routes
+app.use('/api/my-tickets',require('./routes/portal'));
 app.use('/api/events',    eventsRouter);
 app.use('/api/tickets',   ticketsRouter);
+app.use('/api/admin/venue', require('./routes/venue'));
 app.use('/api/admin',     adminRouter);
 app.use('/api/portfolio', portfolioRouter);
 app.use('/api/payments',  paymentsRouter);
@@ -96,7 +104,7 @@ app.get('/api/health', (req, res) => {
 
 // Global error handler
 app.use((err, req, res, next) => {
-  console.error('Unhandled error:', err);
+  console.error('Unhandled request error',err.status || 500);
   res.status(err.status || 500).json({
     error: err.message || 'Internal server error'
   });
@@ -104,7 +112,7 @@ app.use((err, req, res, next) => {
 
 if (process.env.NODE_ENV !== 'production') {
   const PORT = process.env.PORT || 5000;
-  app.listen(PORT, () => {
+  app.listen(PORT, process.env.TEST_MODE==="true" ? "127.0.0.1" : undefined, () => {
     console.log(`\n🚀 EventFlow server running on port ${PORT}`);
     console.log(`   Health: http://localhost:${PORT}/api/health\n`);
   });

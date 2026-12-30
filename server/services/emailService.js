@@ -219,7 +219,7 @@ async function sendPaymentConfirmation({
   const bodyHtml = `
     <p style="font-size:14.5px;line-height:1.65;color:#334155;margin:0 0 18px;">
       Hi ${escHtml(buyerName)},<br><br>
-      Your booking for <strong>${escHtml(eventName)}</strong> has been confirmed. Your official e-ticket PDF with scannable QR code(s) is being sent separately.
+      Your booking for <strong>${escHtml(eventName)}</strong> has been confirmed. Your ticket details and entry instructions are being sent separately.
     </p>
 
     ${detailsTable('Event Details', `
@@ -269,6 +269,7 @@ async function sendTicketEmail({
   eventName,
   tickets,
   pdfBuffer,
+  links = {},
   eventDate,
   eventVenue,
   categoryName,
@@ -283,6 +284,8 @@ async function sendTicketEmail({
   const resolvedQty = tickets.length || 1;
   const resolvedType = categoryName || 'General Admission';
 
+  const liveEntry=tickets.some(t=>t.dynamic_qr);
+  const portal=new URL('/my-tickets',process.env.CLIENT_URL||'https://www.faisalabadtimes.co').href;
   const attendeeRows = tickets.map((t) => {
     const statusLabel = isPr ? 'PR / GUEST PASS' : 'CONFIRMED';
     const statusColor = isPr ? '#92400e' : '#065f46';
@@ -298,7 +301,7 @@ async function sendTicketEmail({
   const bodyHtml = `
     <p style="font-size:14.5px;line-height:1.65;color:#334155;margin:0 0 20px;">
       Hi ${escHtml(buyerName)},<br><br>
-      Your booking for <strong>${safeEvent}</strong> has been confirmed. Your official e-ticket is attached to this email.<br>
+      Your booking for <strong>${safeEvent}</strong> has been confirmed. Your booking PDF is attached to this email.<br>
       We look forward to seeing you at the event.
     </p>
 
@@ -326,11 +329,13 @@ async function sendTicketEmail({
       ${attendeeRows}
     </table>
 
-    ${primaryButton('View My Booking', viewBookingUrl)}
+    ${primaryButton('Add to Calendar',links.calendar)}
+    ${primaryButton('Google Maps',links.maps)}
+    ${liveEntry ? primaryButton('Open My Tickets',portal) : primaryButton('View My Booking', viewBookingUrl)}
 
     <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;font-size:13px;color:#334155;line-height:1.65;">
       <strong style="color:#070b13;">Entry Instructions</strong><br>
-      Download your attached e-ticket or bring a printed copy. Present your unique QR code at the venue entrance for verification.<br>
+      ${liveEntry ? 'Open My Tickets at the gate using this email address and an internet connection. Show your live QR. The PDF is a receipt only.' : 'Present your unique QR from the PDF on your phone or in print.'}<br>
       Each ticket is valid for one admission only.<br>
       Please keep your QR code private to prevent unauthorised use.
     </div>
@@ -350,16 +355,45 @@ async function sendTicketEmail({
     bodyHtml,
   });
 
+  const icsStart = eventDate ? new Date(eventDate) : null;
+  const attachments = [{
+    filename:    `e-ticket-${String(eventName || 'event').replace(/\s+/g, '-').toLowerCase()}.pdf`,
+    content:     pdfBuffer,
+    contentType: 'application/pdf',
+  }];
+  if (icsStart && !Number.isNaN(icsStart.getTime())) {
+    const fmtIcs = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+    const icsEnd = new Date(icsStart.getTime() + 3 * 3600000);
+    const clean = (s) => String(s || '').replace(/[\r\n,;]/g, ' ').trim();
+    const icsBody = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//Faisalabad Times//Ticketing//EN',
+      'METHOD:PUBLISH',
+      'BEGIN:VEVENT',
+      `UID:${String(orderReference || Date.now())}@faisalabadtimes.co`,
+      `DTSTAMP:${fmtIcs(new Date())}`,
+      `DTSTART:${fmtIcs(icsStart)}`,
+      `DTEND:${fmtIcs(icsEnd)}`,
+      `SUMMARY:${clean(eventName)}`,
+      `LOCATION:${clean(eventVenue || 'Faisalabad, Pakistan')}`,
+      `DESCRIPTION:Booking Reference: ${clean(orderReference)} | Present your e-ticket QR at entry.`,
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    attachments.push({
+      filename: 'event-invite.ics',
+      content: Buffer.from(icsBody, 'utf8'),
+      contentType: 'text/calendar; charset=utf-8; method=PUBLISH',
+    });
+  }
+
   await deliverMail({
     from:    FROM,
     to:      buyerEmail,
     subject: `Your e-ticket is confirmed — ${eventName}`,
     html,
-    attachments: [{
-      filename:    `e-ticket-${String(eventName || 'event').replace(/\s+/g, '-').toLowerCase()}.pdf`,
-      content:     pdfBuffer,
-      contentType: 'application/pdf',
-    }],
+    attachments,
   });
 }
 
@@ -399,7 +433,7 @@ async function sendEventReminder({
 
     <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;font-size:13px;color:#334155;line-height:1.7;">
       <strong style="color:#070b13;">Quick Checklist</strong><br>
-      &bull; Download your e-ticket PDF to your phone before arriving<br>
+      &bull; Check your PDF for entry instructions. Live QR holders need email and internet at the gate.<br>
       &bull; Arrive a little early for smooth verification at the entrance<br>
       &bull; Increase your screen brightness when presenting your QR code
     </div>
@@ -663,7 +697,158 @@ async function sendWaitlistAvailableEmail({
   });
 }
 
+async function sendOrderLink(to,url) {
+  return deliverMail({from:process.env.FROM_EMAIL || process.env.SMTP_USER,to,
+    subject:'Your private Faisalabad Times booking link',
+    text:'Open your booking here: '+url+'\nKeep this link private. Anyone with it can access your order. If you did not request it, ignore this email.'});
+}
+
+async function sendOrderAlert(order) {
+  const to=process.env.ORDER_ALERT_EMAIL || process.env.SMTP_USER;
+  if(!to) throw new Error('Order alert inbox not configured');
+  const wa=order.status==='whatsapp_pending';
+  const title=wa ? 'WhatsApp order - awaiting payment' : 'Payment screenshot ready for review';
+  const ref=order.transfer_ref || order.id.slice(-10).toUpperCase();
+  const eventName=order.event_name || order.events?.name || 'Event';
+  const categoryName=order.category_name || order.seat_categories?.name || '';
+  const panel=process.env.ADMIN_URL ? new URL('/purchases?view='+(wa?'whatsapp':'review'),process.env.ADMIN_URL).href : 'Open Admin > Purchases';
+  await deliverMail({from:process.env.FROM_EMAIL || process.env.SMTP_USER,to,
+    subject:`Faisalabad Times | ${title} | ${eventName} | ${ref}`,
+    text:[
+      title,
+      `Event: ${eventName}`,
+      categoryName ? `Ticket Type: ${categoryName}` : null,
+      order.buyer_name ? `Buyer: ${order.buyer_name}` : null,
+      `Order: ${ref}`,
+      `Tickets: ${order.quantity}`,
+      `Expected: PKR ${Number(order.total_amount).toLocaleString('en-PK')}`,
+      'Confirm the transfer in the receiving account before releasing tickets.',
+      panel,
+    ].filter(Boolean).join('\n')});
+}
+
+function sendPortalLink(to,url){
+  return deliverMail({to,from:process.env.FROM_EMAIL||process.env.SMTP_USER,subject:'Faisalabad Times | My tickets',
+    text:'Your private booking link expires in 15 minutes. Do not forward it.\n'+url});
+}
+
+async function sendPostEventRecapEmail({ buyerEmail, buyerName, eventName, upcomingEvents = [] }) {
+  const safeName = escapeHtml(buyerName || 'Guest');
+  const safeEvent = escapeHtml(eventName || 'our event');
+  const baseUrl = (process.env.CLIENT_URL || 'https://www.faisalabadtimes.co').replace(/\/$/, '');
+  const upcomingHtml = upcomingEvents.length
+    ? `<div style="margin:20px 0;padding:14px 16px;background:#161616;border:1px solid rgba(255,255,255,0.08);border-radius:10px;">
+         <p style="margin:0 0 10px;color:#f59e0b;font-size:12px;font-weight:700;letter-spacing:1px;text-transform:uppercase;">Upcoming on Faisalabad Times</p>
+         ${upcomingEvents.slice(0, 3).map(ev => `<p style="margin:6px 0;color:#e5e7eb;font-size:13px;">• <strong>${escapeHtml(ev.name)}</strong>${ev.venue ? ` — ${escapeHtml(ev.venue)}` : ''}</p>`).join('')}
+       </div>`
+    : '';
+  const bodyHtml = `
+    <p style="margin:0 0 16px;color:#e5e7eb;font-size:15px;line-height:1.65;">Hi ${safeName},</p>
+    <p style="margin:0 0 16px;color:#d1d5db;font-size:14px;line-height:1.65;">
+      Thank you for joining us at <strong>${safeEvent}</strong>! We hope you had an unforgettable time.
+    </p>
+    ${upcomingHtml}
+    <div style="margin:24px 0;text-align:center;">
+      <a href="${baseUrl}" style="display:inline-block;background:#f59e0b;color:#0a0a0a;font-weight:700;font-size:14px;text-decoration:none;padding:12px 26px;border-radius:8px;">Explore Upcoming Events →</a>
+    </div>
+    <p style="margin:0;color:#9ca3af;font-size:13px;line-height:1.6;">See you at the next one!<br><strong>Team Faisalabad Times</strong></p>
+  `;
+  const html = wrapEmailLayout({
+    previewText: `Thank you for attending ${eventName}!`,
+    statusText:  'THANK YOU',
+    statusTone:  'success',
+    heading:     `Thanks for attending ${eventName}!`,
+    bodyHtml,
+  });
+  await deliverMail({
+    from: FROM,
+    to: buyerEmail,
+    subject: `Thank you for attending ${eventName} — Faisalabad Times`,
+    html,
+  });
+}
+async function sendIncompleteOrderEmail({ buyerEmail, buyerName, eventName, eventVenue, orderRef, totalAmount, resumeUrl, customSubject, customMessage, promoCode }) {
+  const safeName = escapeHtml(buyerName || 'Guest');
+  const safeEvent = escapeHtml(eventName || 'your event');
+  const safeRef = escapeHtml(orderRef || '');
+  const safeNote = customMessage ? `<p style="margin:0 0 16px;padding:12px 14px;background:rgba(245,158,11,0.1);border-left:3px solid #f59e0b;border-radius:6px;color:#fde68a;font-size:13px;line-height:1.6;">${escapeHtml(customMessage)}</p>` : '';
+  const safePromo = promoCode ? `<p style="margin:8px 0 0;color:#4ade80;font-size:12px;font-weight:700;">Use Promo Code: ${escapeHtml(promoCode)}</p>` : '';
+  const bodyHtml = `
+    <p style="margin:0 0 16px;color:#e5e7eb;font-size:15px;line-height:1.65;">Hi ${safeName},</p>
+    <p style="margin:0 0 16px;color:#d1d5db;font-size:14px;line-height:1.65;">
+      You started a ticket booking for <strong>${safeEvent}</strong>${eventVenue ? ` at ${escapeHtml(eventVenue)}` : ''}, but we haven't received your payment proof yet.
+    </p>
+    ${safeNote}
+    <div style="margin:18px 0;padding:14px 16px;background:#161616;border:1px solid rgba(245,158,11,0.3);border-radius:10px;">
+      <p style="margin:0 0 6px;color:#f59e0b;font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;">Booking Reference: ${safeRef}</p>
+      <p style="margin:0;color:#ffffff;font-size:15px;font-weight:700;">Amount Due: PKR ${Number(totalAmount || 0).toLocaleString('en-PK')}</p>
+      ${safePromo}
+    </div>
+    <p style="margin:0 0 18px;color:#d1d5db;font-size:14px;line-height:1.65;">
+      Seats are limited — tap below to complete your booking and get your e-tickets before they sell out.
+    </p>
+    <div style="margin:24px 0;text-align:center;">
+      <a href="${escapeHtml(resumeUrl)}" style="display:inline-block;background:#f59e0b;color:#0a0a0a;font-weight:700;font-size:14px;text-decoration:none;padding:13px 26px;border-radius:8px;">Complete My Booking →</a>
+    </div>
+    <p style="margin:0;color:#9ca3af;font-size:13px;">Need help? Simply reply to this email.<br><strong>Team Faisalabad Times</strong></p>
+  `;
+  const html = wrapEmailLayout({
+    previewText: `Complete your booking for ${eventName} (${orderRef})`,
+    statusText:  'COMPLETE YOUR BOOKING',
+    statusTone:  'warning',
+    heading:     'Your tickets are waiting!',
+    bodyHtml,
+  });
+  await deliverMail({
+    from: FROM,
+    to: buyerEmail,
+    subject: customSubject ? String(customSubject).trim() : `Complete your booking — ${eventName} (${orderRef})`,
+    html,
+  });
+}
+
+async function sendEventPromoEmail({ buyerEmail, buyerName, eventName, eventDate, eventVenue, startingPrice, eventUrl, customSubject, customMessage, promoCode }) {
+  const safeName = escapeHtml(buyerName || 'Friend');
+  const safeEvent = escapeHtml(eventName || 'New Event');
+  const dateStr = eventDate ? formatEventDate(eventDate) : '';
+  const safeNote = customMessage ? `<p style="margin:0 0 16px;padding:12px 14px;background:rgba(245,158,11,0.1);border-left:3px solid #f59e0b;border-radius:6px;color:#fde68a;font-size:13px;line-height:1.6;">${escapeHtml(customMessage)}</p>` : '';
+  const safePromo = promoCode ? `<p style="margin:8px 0 0;color:#4ade80;font-size:13px;font-weight:700;">Special Promo Code: ${escapeHtml(promoCode)} (auto-applied via button below)</p>` : '';
+  const bodyHtml = `
+    <p style="margin:0 0 16px;color:#e5e7eb;font-size:15px;line-height:1.65;">Hi ${safeName},</p>
+    <p style="margin:0 0 16px;color:#d1d5db;font-size:14px;line-height:1.65;">
+      As a valued Faisalabad Times guest, you're invited to our upcoming event: <strong>${safeEvent}</strong>!
+    </p>
+    ${safeNote}
+    <div style="margin:18px 0;padding:16px;background:#161616;border:1px solid rgba(245,158,11,0.3);border-radius:10px;">
+      ${dateStr ? `<p style="margin:0 0 6px;color:#e5e7eb;font-size:13px;"><strong>Date:</strong> ${escapeHtml(dateStr)}</p>` : ''}
+      ${eventVenue ? `<p style="margin:0 0 6px;color:#e5e7eb;font-size:13px;"><strong>Venue:</strong> ${escapeHtml(eventVenue)}</p>` : ''}
+      ${startingPrice != null ? `<p style="margin:0;color:#f59e0b;font-size:14px;font-weight:700;">Tickets starting from PKR ${Number(startingPrice).toLocaleString('en-PK')}</p>` : ''}
+      ${safePromo}
+    </div>
+    <div style="margin:24px 0;text-align:center;">
+      <a href="${escapeHtml(eventUrl)}" style="display:inline-block;background:#f59e0b;color:#0a0a0a;font-weight:700;font-size:14px;text-decoration:none;padding:13px 28px;border-radius:8px;">Book Tickets Now →</a>
+    </div>
+    <p style="margin:0;color:#9ca3af;font-size:13px;">See you there!<br><strong>Team Faisalabad Times</strong></p>
+  `;
+  const html = wrapEmailLayout({
+    previewText: `New on Faisalabad Times: ${eventName}`,
+    statusText:  'UPCOMING EVENT',
+    statusTone:  'info',
+    heading:     eventName,
+    bodyHtml,
+  });
+  await deliverMail({
+    from: FROM,
+    to: buyerEmail,
+    subject: customSubject ? String(customSubject).trim() : `You're invited: ${eventName} — Faisalabad Times`,
+    html,
+  });
+}
+
 module.exports = {
+  sendPortalLink,
+  sendOrderAlert,
+  sendOrderLink,
   sendPaymentConfirmation,
   sendTicketEmail,
   sendEventReminder,
@@ -671,6 +856,9 @@ module.exports = {
   sendCorrectionRequestEmail,
   sendTransferRejectionEmail,
   sendWaitlistAvailableEmail,
+  sendPostEventRecapEmail,
+  sendIncompleteOrderEmail,
+  sendEventPromoEmail,
   getCapturedEmails,
   clearCapturedEmails,
 };

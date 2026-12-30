@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { getAdminEvents, generateEventPassFile } from '../lib/api'
 
 const PASS_TYPES = [
@@ -34,6 +34,7 @@ export default function EventPasses() {
   const [roleOrStall,  setRoleOrStall]  = useState('')
   const [phone,        setPhone]        = useState('')
   const [passId,       setPassId]       = useState(makePassId(1))
+  const [reentryAllowed, setReentryAllowed] = useState(false)
 
   // Page design & QR layout
   const [templateFile,    setTemplateFile]    = useState(null)
@@ -90,6 +91,7 @@ export default function EventPasses() {
       organization: organization.trim(),
       roleOrStall:  roleOrStall.trim(),
       phone:        phone.trim(),
+      reentryAllowed,
     }
   }
 
@@ -156,14 +158,20 @@ export default function EventPasses() {
   }
 
   // Preview aspect ratio calculation
-  const previewMaxW = 320
+  const previewBox = useRef(null)
+  const [previewMaxW,setPreviewMaxW]=useState(320)
+  useEffect(()=>{
+    const observer=new ResizeObserver(([entry])=>setPreviewMaxW(Math.min(320,Math.floor(entry.contentRect.width))))
+    observer.observe(previewBox.current)
+    return ()=>observer.disconnect()
+  },[])
   const aspect = Number(passH) / Math.max(1, Number(passW))
   const previewW = previewMaxW
   const previewH = Math.round(previewMaxW * aspect)
   const qrPreviewPx = Math.round((Number(qrSize) / Math.max(1, Number(passW))) * previewW)
 
   return (
-    <div style={{ padding: '36px 40px', maxWidth: '1400px' }}>
+    <div className="admin-form-page" style={{ padding: '36px 40px', maxWidth: '1400px' }}>
       {/* Header */}
       <div style={{ marginBottom: '28px' }}>
         <p style={{
@@ -192,7 +200,7 @@ export default function EventPasses() {
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(340px, 1.2fr) minmax(300px, 1fr)', gap: '24px', alignItems: 'start' }}>
+      <div className="split-workspace" style={{ display: 'grid', gridTemplateColumns: 'minmax(340px, 1.2fr) minmax(300px, 1fr)', gap: '24px', alignItems: 'start' }}>
 
         {/* LEFT: Pass Details + Design Settings */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
@@ -241,7 +249,7 @@ export default function EventPasses() {
             </div>
 
             {/* Event */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+            <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
               <div>
                 <label style={labelStyle}>Event</label>
                 <select
@@ -269,7 +277,7 @@ export default function EventPasses() {
             </div>
 
             {/* Holder Name & Organization */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+            <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
               <div>
                 <label style={labelStyle}>Person Name *</label>
                 <input
@@ -293,7 +301,7 @@ export default function EventPasses() {
             </div>
 
             {/* Role / Stall & Phone */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+            <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
               <div>
                 <label style={labelStyle}>{activeTypeMeta.roleLabel}</label>
                 <input
@@ -315,6 +323,11 @@ export default function EventPasses() {
                 />
               </div>
             </div>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: 'var(--gray-light)', cursor: 'pointer' }}>
+              <input type="checkbox" checked={reentryAllowed} onChange={e => setReentryAllowed(e.target.checked)} />
+              Allow Multiple Re-Entries (for Crew / Management / Vendors)
+            </label>
 
             <button type="submit" className="btn-gold" style={{ alignSelf: 'flex-start', padding: '10px 18px', fontSize: '13px' }}>
               + Add Pass to Batch ({passes.length})
@@ -371,7 +384,7 @@ export default function EventPasses() {
             </div>
 
             {/* Dimensions & QR floats */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '10px' }}>
+            <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '10px' }}>
               <div>
                 <label style={labelStyle}>Width (mm)</label>
                 <input className="input" type="number" step="0.1" value={passW} onChange={e => setPassW(e.target.value)} style={{ width: '100%' }} />
@@ -476,7 +489,7 @@ export default function EventPasses() {
         </div>
 
         {/* RIGHT: Live Visual Preview + Download Buttons */}
-        <div style={{
+        <div ref={previewBox} style={{
           background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.06)',
           borderRadius: '14px', padding: '24px', position: 'sticky', top: '24px',
           display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '18px',

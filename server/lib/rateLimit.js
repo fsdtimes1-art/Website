@@ -4,7 +4,7 @@ const buckets = new Map();
 
 function getClientIp(req) {
   const fwd = req.headers['x-forwarded-for'];
-  if (fwd) return String(fwd).split(',')[0].trim();
+  if (fwd && (process.env.VERCEL === '1' || process.env.TEST_MODE === 'true')) return String(fwd).split(',')[0].trim();
   return req.ip || req.socket?.remoteAddress || 'unknown';
 }
 
@@ -14,7 +14,7 @@ function createRateLimiter({ windowMs = 10 * 60 * 1000, max = 20, message = 'Too
       return next();
     }
 
-    const key = `rl:${req.baseUrl}${req.path}:${getClientIp(req)}`;
+    const key = `rl:${req.baseUrl}${req.route?.path || req.path}:${getClientIp(req)}`;
     const now = Date.now();
     const cutoff = now - windowMs;
 

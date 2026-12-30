@@ -199,57 +199,7 @@ function OverviewTab({ stats, batches, loadingStats, loadingBatches, onDownloadP
         </select>
       </div>
 
-      {/* Distributor / Consignment Reconciliation Summary */}
-      {(() => {
-        const bySeller = {}
-        filteredBatches.forEach(b => {
-          const seller = (b.assigned_to || '').trim()
-          if (!seller) return
-          if (!bySeller[seller]) {
-            bySeller[seller] = { seller, issued: 0, active: 0, inactive: 0, voided: 0, scanned: 0, expectedCash: 0 }
-          }
-          const c = b.ticketCounts || {}
-          const active = c.active || 0
-          const price = (b.batch_tag && b.batch_tag !== 'paid') ? 0 : Number(b.seat_categories?.price || 0)
-          bySeller[seller].issued += Number(b.quantity || 0)
-          bySeller[seller].active += active
-          bySeller[seller].inactive += (c.inactive || 0)
-          bySeller[seller].voided += (c.void || 0)
-          bySeller[seller].scanned += (c.scanned || 0)
-          bySeller[seller].expectedCash += active * price
-        })
-        const rows = Object.values(bySeller)
-        if (rows.length === 0) return null
-        return (
-          <div style={{ ...S.card, padding: '16px 20px', marginBottom: '20px' }}>
-            <p style={{ ...S.label, marginBottom: '10px', color: 'var(--gold)' }}>
-              👤 Distributor / Seller Reconciliation ({rows.length})
-            </p>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '10px' }}>
-              {rows.map(r => (
-                <div key={r.seller} style={{
-                  background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.06)',
-                  borderRadius: '10px', padding: '12px 14px',
-                }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                    <strong style={{ color: 'var(--white)', fontSize: '13px' }}>{r.seller}</strong>
-                    <span style={{ color: 'var(--gold)', fontSize: '12px', fontWeight: 700 }}>
-                      PKR {r.expectedCash.toLocaleString()}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: '11px', color: 'var(--gray-mid)', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                    <span>Issued: {r.issued}</span>
-                    <span style={{ color: '#4ade80' }}>Active: {r.active}</span>
-                    <span>Returned/Inactive: {r.inactive}</span>
-                    <span>Scanned: {r.scanned}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )
-      })()}
-
+      <a href="/?view=paper" style={{display:'inline-block',marginBottom:18,color:'var(--gold)'}}>Distributor balances and collection history &rarr;</a>
       {/* Batch cards */}
       {loadingBatches ? (
         <div style={{ display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
@@ -327,7 +277,7 @@ function OverviewTab({ stats, batches, loadingStats, loadingBatches, onDownloadP
                   </p>
                 </div>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                  <span style={{ ...S.label, margin: 0, whiteSpace: 'nowrap' }}>
+                  <span style={{ ...S.label, margin: 0, whiteSpace: 'normal' }}>
                     ✅ {b.ticketCounts?.active ?? 0} active &nbsp;
                     📋 {b.ticketCounts?.inactive ?? 0} unused &nbsp;
                     📷 {b.ticketCounts?.scanned ?? 0} scanned
@@ -443,7 +393,7 @@ function GeneratorTab({ events, onCreated, onToast }) {
 
   return (
     <form onSubmit={handleSubmit}>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '24px' }}>
+      <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '24px' }}>
 
         {/* Left column */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
@@ -482,7 +432,7 @@ function GeneratorTab({ events, onCreated, onToast }) {
           </div>
 
           {/* Quantity + Start Serial */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+          <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
             <div>
               <label style={S.label}>Quantity (1–50 per batch)</label>
               <input
@@ -507,7 +457,7 @@ function GeneratorTab({ events, onCreated, onToast }) {
           </div>
 
           {/* Batch Type + Distributor */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+          <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
             <div>
               <label style={S.label}>Batch Type</label>
               <select
@@ -574,7 +524,7 @@ function GeneratorTab({ events, onCreated, onToast }) {
           <div style={{ ...S.card, padding: '20px' }}>
             <p style={{ ...S.sectionHead, marginBottom: '16px' }}>QR CODE PLACEMENT</p>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '16px' }}>
+            <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '16px' }}>
               <div>
                 <label style={S.label}>QR Left Edge (% of width)</label>
                 <input type="number" min={0} max={100} step={0.1} className="input"
@@ -678,7 +628,7 @@ function GeneratorTab({ events, onCreated, onToast }) {
 
           <div style={{ ...S.card, padding: '20px' }}>
             <p style={{ ...S.sectionHead, marginBottom: '16px' }}>TICKET DIMENSIONS</p>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+            <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
               <div>
                 <label style={S.label}>Width (mm)</label>
                 <input type="number" min={80} max={350} step={1} className="input"
@@ -1105,7 +1055,7 @@ function ActivationTab({ batches, onToast, onRefresh }) {
           )}
 
           {/* Serial range */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+          <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
             <div>
               <label style={S.label}>From Serial #</label>
               <input
@@ -1392,7 +1342,7 @@ export default function PhysicalTickets() {
   }
 
   return (
-    <div style={{ padding: '36px 40px', maxWidth: '1200px' }}>
+    <div className="admin-form-page" style={{ padding: '36px 40px', maxWidth: '1200px' }}>
 
       {/* ── Page header ── */}
       <div style={{ marginBottom: '32px' }}>

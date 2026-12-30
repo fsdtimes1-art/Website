@@ -1,6 +1,8 @@
+import MyTickets from './pages/MyTickets'
 /** Midnight Circuit app shell: static public pages with shared navigation and footer. */
 import { Routes, Route, useLocation } from 'react-router-dom'
 import { useEffect }                  from 'react'
+import { initAnalytics, trackPageView } from './lib/analytics'
 import Navbar                          from './components/Navbar'
 import Footer                          from './components/Footer'
 import Home                            from './pages/Home'
@@ -18,7 +20,12 @@ function ScrollToTop() {
   const { pathname } = useLocation()
 
   useEffect(() => {
+    initAnalytics()
+  }, [])
+
+  useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
+    trackPageView(pathname)
   }, [pathname])
 
   return null
@@ -32,6 +39,7 @@ export default function App() {
 
       <main className="ft-app-main">
         <Routes>
+          <Route path="/my-tickets" element={<MyTickets />} />
           <Route path="/"                  element={<Home />} />
           <Route path="/how-it-works"      element={<HowItWorks />} />
           <Route path="/events"            element={<Events />} />

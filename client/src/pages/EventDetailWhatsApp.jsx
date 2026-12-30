@@ -1,3 +1,5 @@
+import EventLinks from '../components/EventLinks'
+import {activeOffer,earlySubtotal,ticketPrice} from '../lib/pricing'
 /**
  * WhatsApp ticket-flow page — enhanced with SEO, confetti, share, countdown, order ref.
  */
@@ -5,12 +7,13 @@ import { useEffect, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Helmet } from 'react-helmet-async'
 import confetti from 'canvas-confetti'
+import { trackEvent, trackFunnelStep } from '../lib/analytics'
 import {
+  cancelDirectTransfer,
   claimFreeOrder,
   createWhatsappOrder,
   getEvent,
   getEventSlug,
-  getOrderTotal,
   getOrderTotals,
   getPrivateOrder,
   joinEventWaitlist,
@@ -34,7 +37,7 @@ function TicketPicker({ categories = [], maxPerOrder = 10, selection, onSelectio
       const soldOut = remaining <= 0
       const active = selected?.id === category.id
       return <button key={category.id} className={`flow-ticket-row ${active ? 'is-selected' : ''} ${soldOut ? 'is-sold' : ''}`} disabled={soldOut} onClick={() => onSelectionChange({ category, quantity: active ? quantity : 1 })}>
-        <span className="flow-ticket-radio" aria-hidden="true"><i /></span><span className="flow-ticket-copy"><strong>{category.name}</strong>{soldOut && <small>Sold out</small>}</span><span className="flow-ticket-price">PKR {Number(category.price).toLocaleString()}<small>per ticket</small></span>
+        <span className="flow-ticket-radio" aria-hidden="true"><i /></span><span className="flow-ticket-copy"><strong>{category.name}</strong>{soldOut && <small>Sold out</small>}</span><span className="flow-ticket-price">PKR {ticketPrice(category).toLocaleString()}<small>{activeOffer(category)?<><s>PKR {Number(category.price).toLocaleString()}</s> · Early bird</>:'per ticket'}</small></span>
       </button>
     })}
     {selected && <div className="flow-quantity"><div><p>Quantity</p><span>{maxQty < maxPerOrder ? `Maximum ${maxQty} tickets available` : `Maximum ${maxQty} tickets per order`}</span></div><div className="flow-stepper"><button disabled={quantity <= 1} onClick={() => onSelectionChange({ category: selected, quantity: quantity - 1 })}>−</button><b>{quantity}</b><button disabled={quantity >= maxQty} onClick={() => onSelectionChange({ category: selected, quantity: quantity + 1 })}>+</button></div></div>}
@@ -64,6 +67,8 @@ export default function EventDetailWhatsApp() {
   const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
   const reviewEvent = location.state?.reviewEvent
+  const [,refreshOffer]=useState(0)
+  useEffect(()=>{const timer=setInterval(()=>refreshOffer(n=>n+1),5000);return ()=>clearInterval(timer)},[])
   const [event, setEvent] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -83,6 +88,7 @@ export default function EventDetailWhatsApp() {
   const [uploadingProof, setUploadingProof] = useState(false)
   const [copiedField, setCopiedField]     = useState('')
   const [showLookup, setShowLookup]       = useState(false)
+  const [lookupMessage,setLookupMessage] = useState(null)
   const [lookupRef, setLookupRef]         = useState('')
   const [lookupEmail, setLookupEmail]     = useState('')
   const [lookupLoading, setLookupLoading] = useState(false)
@@ -104,7 +110,20 @@ export default function EventDetailWhatsApp() {
     if (reviewEvent) { setEvent(reviewEvent); setLoading(false); return }
     getEvent(id).then((ev) => {
       setEvent(ev)
+      trackFunnelStep(ev.id, 'views')
+      trackEvent('view_item', {
+        currency: 'PKR',
+        items: [{ item_id: ev.id, item_name: ev.name }],
+      })
       const cleanSlug = getEventSlug(ev)
+      const urlPromo = new URLSearchParams(window.location.search).get('promo')
+      if (urlPromo) {
+        const code = urlPromo.trim().toUpperCase()
+        setPromoInput(code)
+        validatePromoCode({ eventId: ev.id, categoryId: ev.seat_categories?.[0]?.id, quantity: 1, code })
+          .then(res => { if (res?.valid) setAppliedPromo(res) })
+          .catch(() => {})
+      }
       if (cleanSlug && !searchParams.get('order') && !searchParams.get('token')) {
         const cleanPath = `/events/${cleanSlug}`
         if (window.location.pathname !== cleanPath) {
@@ -114,26 +133,43 @@ export default function EventDetailWhatsApp() {
     }).catch(err => setError(err.message)).finally(() => setLoading(false))
   }, [id, reviewEvent])
 
-  // Load private order if ?order=...&token=... is in URL, then strip token from address bar
+  // Fragments stay out of web server logs. Accept old emailed query links too.
   useEffect(() => {
-    const qOrder = searchParams.get('order')
-    const qToken = searchParams.get('token')
-    if (!qOrder || !qToken) return
-    getPrivateOrder({ purchaseId: qOrder, token: qToken })
-      .then(data => {
-        setTransferOrder({
-          ...data,
-          accessToken: qToken,
-        })
-        const cleanSlug = event ? getEventSlug(event) : id
-        window.history.replaceState({}, '', `/events/${cleanSlug}`)
-      })
-      .catch(err => setFormError(err.message))
-  }, [searchParams, event, id])
+    const params=location.hash.startsWith('#order=') ? new URLSearchParams(location.hash.slice(1)) : searchParams
+    const purchaseId=params.get('order')
+    const token=params.get('token')
+    if (!purchaseId || !token) return
+    window.history.replaceState(window.history.state,'',window.location.pathname)
+    let active=true
+    getPrivateOrder({purchaseId,token})
+      .then(data=>{if(active) setTransferOrder({...data,accessToken:token})})
+      .catch(err=>{if(active) setFormError(err.message)})
+    return ()=>{active=false}
+  },[location.hash,searchParams])
+
+  useEffect(()=>{
+    const waitingForTickets=transferOrder?.status==='completed' && (!transferOrder.tickets?.length || !transferOrder.emailStatus || transferOrder.emailStatus==='pending')
+    if (transferOrder?.status!=='under_review' && !waitingForTickets) return
+    const {purchaseId,accessToken}=transferOrder
+    let active=true
+    let pending=false
+    async function refresh(){
+      if (document.hidden || pending) return
+      pending=true
+      try {
+        const next=await getPrivateOrder({purchaseId,token:accessToken})
+        if(active && next.status!=='under_review') setTransferOrder({...next,accessToken})
+      } catch { /* Keep the last confirmed status while offline. */ }
+      finally { pending=false }
+    }
+    if (waitingForTickets && transferOrder.emailStatus===undefined) refresh()
+    const timer=setInterval(refresh,30000)
+    return ()=>{active=false;clearInterval(timer)}
+  },[transferOrder])
 
   // Hold countdown timer
   useEffect(() => {
-    if (!transferOrder?.holdExpiresAt || transferOrder.status !== 'awaiting_transfer') {
+    if (!transferOrder?.holdExpiresAt || !['awaiting_transfer','correction_requested'].includes(transferOrder.status)) {
       setHoldSecsLeft(null)
       return
     }
@@ -154,6 +190,22 @@ export default function EventDetailWhatsApp() {
 
   function handleSelectionChange(next) {
     setSelection(next)
+    if (appliedPromo && (next?.category?.id !== selection?.category?.id || next?.quantity !== selection?.quantity)) {
+      setAppliedPromo(null)
+      setPromoError(null)
+    }
+    if (next?.category && event) {
+      trackFunnelStep(event.id, 'selects')
+      trackEvent('select_item', {
+        item_list_name: event.name,
+        items: [{
+          item_id: next.category.id,
+          item_name: next.category.name,
+          price: Number(next.category.price || 0),
+          quantity: Number(next.quantity || 1),
+        }],
+      })
+    }
     setExtraNames(previous => {
       const names = previous.slice(0, Math.max(next.quantity - 1, 0))
       while (names.length < next.quantity - 1) names.push('')
@@ -174,6 +226,17 @@ export default function EventDetailWhatsApp() {
     }
   }
 
+  async function checkoutError(err){
+    setFormError(err.message)
+    if(!/price changed|early bird availability changed/i.test(err.message))return
+    try{
+      const updated=await getEvent(id)
+      setEvent(updated)
+      setSelection(prev=>({...prev,category:updated.seat_categories.find(c=>c.id===prev.category?.id)||null}))
+      setFormError('Ticket pricing changed. Please check the updated total before continuing.')
+    }catch{ /* Keep the original refresh message. */ }
+  }
+
   async function handleSendWhatsapp() {
     if (!selection.category) return setFormError('Please select a ticket type.')
     if (!form.name.trim()) return setFormError('Please enter your full name.')
@@ -183,10 +246,10 @@ export default function EventDetailWhatsApp() {
     setSending(true)
     const ticketNames = [form.name.trim(), ...extraNames.map(name => name.trim())]
     try {
-      const { purchaseId } = await createWhatsappOrder({
+      const { purchaseId, totalAmount, promoDiscount } = await createWhatsappOrder({
         eventId: event.id,
         categoryId: selection.category.id,
-        quantity: selection.quantity,
+        quantity: selection.quantity, expectedSubtotal:earlySubtotal(selection.category,selection.quantity).subtotal,
         buyerName: form.name.trim(),
         buyerEmail: form.email.trim(),
         buyerPhone: form.phone.trim(),
@@ -194,13 +257,25 @@ export default function EventDetailWhatsApp() {
         promoCode: appliedPromo?.code || '',
       })
       setOrderId(purchaseId)
-      const totals = getOrderTotals(selection.category.price, selection.quantity, event.discounts || [], selection.category.service_fee)
+      trackFunnelStep(event.id, 'checkouts')
+      trackEvent('begin_checkout', {
+        currency: 'PKR',
+        value: Number(totalAmount || 0),
+        checkout_method: 'whatsapp',
+        items: [{
+          item_id: selection.category.id,
+          item_name: `${event.name} — ${selection.category.name}`,
+          price: Number(selection.category.price || 0),
+          quantity: Number(selection.quantity || 1),
+        }],
+      })
+      const totals = getOrderTotals(selection.category.price, selection.quantity, event.discounts || [], selection.category.service_fee,earlySubtotal(selection.category,selection.quantity).subtotal, event)
       const discountLines = (event.discounts || []).map(discount => {
         const amount = discount.type === 'percent' ? totals.subtotal * Number(discount.value) / 100 : Number(discount.value)
         return `*${discount.label}${discount.type === 'percent' ? ` (-${discount.value}%)` : ''}:* − PKR ${amount.toLocaleString()}`
       })
       const eventDateStr = !Number.isNaN(new Date(event.date).getTime())
-        ? new Date(event.date).toLocaleDateString('en-PK', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
+        ? new Date(event.date).toLocaleDateString('en-PK', { timeZone:'Asia/Karachi', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
         : 'TBA'
       const lines = [
         `🎟️ *New Ticket Order — ${event.name}*`, '',
@@ -214,15 +289,17 @@ export default function EventDetailWhatsApp() {
         `*Attendees:* ${ticketNames.join(', ')}`, '',
         `*Ticket Price:* PKR ${totals.subtotal.toLocaleString()}`,
         ...discountLines,
+        promoDiscount ? '*Promo:* - PKR '+Number(promoDiscount).toLocaleString() : null,
         `*Service fee:* PKR ${totals.fees.toLocaleString()}`,
-        `*Total:* PKR ${totals.total.toLocaleString()}`, '',
+        `*Total:* PKR ${Number(totalAmount).toLocaleString()}`, '',
+        'I will send my payment screenshot and transaction reference in this chat.',
         `*Order Ref:* ${purchaseId}`,
       ].filter(Boolean).join('\n')
       const url = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(lines)}`
       setSubmitted(true)
       window.location.href = url
     } catch (err) {
-      setFormError(err.message)
+      await checkoutError(err)
     } finally { setSending(false) }
   }
 
@@ -238,7 +315,7 @@ export default function EventDetailWhatsApp() {
       const res = await reserveDirectTransfer({
         eventId: event.id,
         categoryId: selection.category.id,
-        quantity: selection.quantity,
+        quantity: selection.quantity, expectedSubtotal:earlySubtotal(selection.category,selection.quantity).subtotal,
         buyerName: form.name.trim(),
         buyerEmail: form.email.trim(),
         buyerPhone: form.phone.trim(),
@@ -246,9 +323,21 @@ export default function EventDetailWhatsApp() {
         promoCode: appliedPromo?.code || '',
       })
       setTransferOrder(res)
-      setSearchParams({ order: res.purchaseId, token: res.accessToken }, { replace: true })
+      trackFunnelStep(event.id, 'checkouts')
+      trackEvent('begin_checkout', {
+        currency: 'PKR',
+        value: Number(res.totalAmount || 0),
+        checkout_method: 'direct_transfer',
+        items: [{
+          item_id: selection.category.id,
+          item_name: `${event.name} — ${selection.category.name}`,
+          price: Number(selection.category.price || 0),
+          quantity: Number(selection.quantity || 1),
+        }],
+      })
+
     } catch (err) {
-      setFormError(err.message)
+      await checkoutError(err)
     } finally {
       setSending(false)
     }
@@ -266,7 +355,7 @@ export default function EventDetailWhatsApp() {
       const res = await claimFreeOrder({
         eventId: event.id,
         categoryId: selection.category.id,
-        quantity: selection.quantity,
+        quantity: selection.quantity, expectedSubtotal:earlySubtotal(selection.category,selection.quantity).subtotal,
         buyerName: form.name.trim(),
         buyerEmail: form.email.trim(),
         buyerPhone: form.phone.trim(),
@@ -277,9 +366,21 @@ export default function EventDetailWhatsApp() {
         ...res,
         buyerEmail: form.email.trim(),
       })
-      setSearchParams({ order: res.purchaseId, token: res.accessToken }, { replace: true })
+      trackEvent('purchase', {
+        transaction_id: res.purchaseId,
+        currency: 'PKR',
+        value: 0,
+        checkout_method: 'free_claim',
+        items: [{
+          item_id: selection.category.id,
+          item_name: `${event.name} — ${selection.category.name}`,
+          price: 0,
+          quantity: Number(selection.quantity || 1),
+        }],
+      })
+
     } catch (err) {
-      setFormError(err.message)
+      await checkoutError(err)
     } finally {
       setSending(false)
     }
@@ -297,7 +398,7 @@ export default function EventDetailWhatsApp() {
         purchaseId: transferOrder.purchaseId,
         accessToken: transferOrder.accessToken,
         transactionRef: txRefInput.trim(),
-        file: proofFile,
+        file: await prepareProof(proofFile),
       })
       setTransferOrder(prev => ({
         ...prev,
@@ -308,6 +409,13 @@ export default function EventDetailWhatsApp() {
         reviewReason: null,
       }))
       setProofFile(null)
+      if (event?.id) trackFunnelStep(event.id, 'proofs')
+      trackEvent('add_payment_info', {
+        currency: 'PKR',
+        value: Number(transferOrder.totalAmount || 0),
+        payment_type: 'direct_transfer_proof',
+        item_name: event?.name || 'Event',
+      })
     } catch (err) {
       setFormError(err.message)
     } finally {
@@ -322,10 +430,7 @@ export default function EventDetailWhatsApp() {
     setLookupLoading(true)
     try {
       const found = await lookupPrivateOrder({ orderRef: lookupRef.trim(), email: lookupEmail.trim() })
-      const details = await getPrivateOrder({ purchaseId: found.purchaseId, token: found.accessToken })
-      setTransferOrder({ ...details, accessToken: found.accessToken })
-      setSearchParams({ order: found.purchaseId, token: found.accessToken }, { replace: true })
-      setShowLookup(false)
+      setLookupMessage(found.message)
     } catch (err) {
       setFormError(err.message)
     } finally {
@@ -385,16 +490,17 @@ export default function EventDetailWhatsApp() {
   if (error || !event) return <div className="flow-loading"><p>{error || 'Event not found'}</p><button onClick={() => navigate('/events')}>Back to events</button></div>
 
   const eventDate = new Date(event.date)
-  const date = Number.isNaN(eventDate.getTime()) ? 'Date to be announced' : eventDate.toLocaleDateString('en-PK', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
-  const startTime = Number.isNaN(eventDate.getTime()) ? '' : eventDate.toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' })
-  const endTime = event.end_time ? new Date(event.end_time).toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' }) : ''
+  const date = Number.isNaN(eventDate.getTime()) ? 'Date to be announced' : eventDate.toLocaleDateString('en-PK', { timeZone:'Asia/Karachi', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+  const startTime = Number.isNaN(eventDate.getTime()) ? '' : eventDate.toLocaleTimeString('en-PK', { timeZone:'Asia/Karachi', hour: '2-digit', minute: '2-digit' })
+  const endTime = event.end_time ? new Date(event.end_time).toLocaleTimeString('en-PK', { timeZone:'Asia/Karachi', hour: '2-digit', minute: '2-digit' }) : ''
   const time = startTime && endTime ? `${startTime} – ${endTime}` : startTime
-  const totals = selection.category ? getOrderTotals(selection.category.price, selection.quantity, event.discounts || [], selection.category.service_fee) : null
+  const totals = selection.category ? getOrderTotals(selection.category.price, selection.quantity, event.discounts || [], selection.category.service_fee,earlySubtotal(selection.category,selection.quantity).subtotal, event) : null
   const promoDiscount = appliedPromo && totals
     ? (appliedPromo.discountType === 'percent'
         ? Math.min(Math.round(Math.max(totals.subtotal - totals.discountAmount, 0) * appliedPromo.discountValue / 100), Math.max(totals.subtotal - totals.discountAmount, 0))
         : Math.min(appliedPromo.discountValue, Math.max(totals.subtotal - totals.discountAmount, 0)))
     : 0
+  const early=selection.category&&earlySubtotal(selection.category,selection.quantity)
   const orderTotal = totals ? Math.max(totals.total - promoDiscount, 0) : 0
   const salesClosed = Boolean(event.sales_close_at && new Date(event.sales_close_at).getTime() <= Date.now())
   const soldOutCategories = (event.seat_categories || []).filter(c => Number(c.total_seats) - Number(c.sold_seats) <= 0)
@@ -457,6 +563,20 @@ export default function EventDetailWhatsApp() {
         )}
       </section>
       {event.description && <section id="details" className="flow-section flow-about"><header><p>02 / ABOUT</p><h2>Event details</h2></header><p>{event.description}</p></section>}
+      {event.venue && (
+        <section className="flow-section">
+          <header><p>03 / LOCATION</p><h2>Venue map</h2></header>
+          <div style={{ borderRadius: '12px', overflow: 'hidden', border: '1px solid #255473', background: '#07111e' }}>
+            <iframe
+              title={`Map for ${event.venue}`}
+              src={`https://www.google.com/maps?q=${encodeURIComponent(event.venue + ', Faisalabad, Pakistan')}&output=embed`}
+              style={{ width: '100%', height: '230px', border: 0, display: 'block' }}
+              loading="lazy"
+              referrerPolicy="no-referrer-when-downgrade"
+            />
+          </div>
+        </section>
+      )}
     </section>
     <aside className="flow-cart"><div className="flow-cart-top"><p>Your ticket desk</p><h2>{transferOrder ? 'Direct transfer' : submitted ? 'Order prepared' : selection.category ? 'Order summary' : 'Your order'}</h2></div>
       {transferOrder ? (
@@ -464,7 +584,7 @@ export default function EventDetailWhatsApp() {
           <div className="flow-order-ref" style={{ margin: 0 }}>
             <p>Transfer Reference · {transferOrder.status?.replace(/_/g, ' ').toUpperCase()}</p>
             <strong>{transferOrder.transferRef || transferOrder.purchaseId?.slice(-10).toUpperCase()}</strong>
-            {holdSecsLeft !== null && transferOrder.status === 'awaiting_transfer' && (
+            {holdSecsLeft !== null && ['awaiting_transfer','correction_requested'].includes(transferOrder.status) && (
               <div style={{
                 marginTop: '10px', padding: '12px 14px', borderRadius: '10px',
                 background: holdSecsLeft > 300 ? 'rgba(41,220,255,0.14)' : 'rgba(239,68,68,0.18)',
@@ -496,49 +616,69 @@ export default function EventDetailWhatsApp() {
           {transferOrder.instructions && (
             <div style={{ background: '#07111e', border: '1px solid #255473', borderRadius: '10px', padding: '12px', display: 'grid', gap: '8px', fontSize: '12px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ color: '#8faec2' }}>Method</span>
+                <span style={{ color: '#8faec2' }}>Bank / Wallet</span>
                 <strong>{transferOrder.instructions.method}</strong>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
                 <span style={{ color: '#8faec2' }}>Title</span>
-                <strong>{transferOrder.instructions.accountTitle}</strong>
+                <button type="button" onClick={() => copyValue('title', transferOrder.instructions.accountTitle)} style={{ background: 'rgba(255,255,255,0.05)', border: '1px solid #355872', color: '#fff', borderRadius: '6px', padding: '3px 8px', fontSize: '11px', cursor: 'pointer' }}>
+                  {copiedField === 'title' ? '✓ Copied' : `${transferOrder.instructions.accountTitle} · Copy`}
+                </button>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
                 <span style={{ color: '#8faec2' }}>Account / IBAN</span>
-                <button type="button" onClick={() => copyValue('acct', transferOrder.instructions.accountNumber)} style={{ background: 'rgba(41,220,255,0.12)', border: '1px solid #29dcff', color: '#a9f4ff', borderRadius: '6px', padding: '4px 8px', fontSize: '11px', cursor: 'pointer' }}>
+                <button type="button" onClick={() => copyValue('acct', transferOrder.instructions.accountNumber)} style={{ background: 'rgba(41,220,255,0.12)', border: '1px solid #29dcff', color: '#a9f4ff', borderRadius: '6px', padding: '4px 8px', fontSize: '11px', fontWeight: '700', cursor: 'pointer' }}>
                   {copiedField === 'acct' ? '✓ Copied' : `${transferOrder.instructions.accountNumber} · Copy`}
                 </button>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ color: '#8faec2' }}>Amount Due</span>
-                <strong style={{ color: '#29dcff', fontSize: '14px' }}>PKR {Number(transferOrder.totalAmount || 0).toLocaleString()}</strong>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                <span style={{ color: '#8faec2' }}>Amount</span>
+                <button type="button" onClick={() => copyValue('amt', Number(transferOrder.totalAmount || 0))} style={{ background: 'rgba(41,220,255,0.12)', border: '1px solid #29dcff', color: '#29dcff', borderRadius: '6px', padding: '4px 8px', fontSize: '12px', fontWeight: '800', cursor: 'pointer' }}>
+                  {copiedField === 'amt' ? '✓ Copied' : `PKR ${Number(transferOrder.totalAmount || 0).toLocaleString()} · Copy`}
+                </button>
               </div>
-              {transferOrder.instructions.instructions && (
-                <p style={{ margin: '4px 0 0', color: '#a8c4d6', fontSize: '11px', lineHeight: 1.4 }}>{transferOrder.instructions.instructions}</p>
-              )}
+              <p style={{ margin: '2px 0 0', color: '#9ab9cb', fontSize: '11px', lineHeight: 1.4 }}>
+                {transferOrder.instructions.instructions || 'Transfer the exact amount via JazzCash, Easypaisa, SadaPay, or your bank app, then upload the receipt below.'}
+              </p>
             </div>
           )}
 
           {/* Private return link */}
-          <div style={{ background: '#10243a', borderRadius: '8px', padding: '10px', fontSize: '11px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-            <span style={{ color: '#b8d5e6' }}>Save your private return link before switching apps:</span>
+          <div style={{ background: '#10243a', borderRadius: '8px', padding: '9px 10px', fontSize: '11px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+            <span style={{ color: '#b8d5e6' }}>Save order link before switching apps:</span>
             <button type="button" onClick={() => copyValue('link', `${window.location.origin}/events/${getEventSlug(event) || id}?order=${transferOrder.purchaseId}&token=${transferOrder.accessToken}`)} style={{ background: '#050b14', border: '1px solid #416783', color: '#fff', borderRadius: '6px', padding: '5px 8px', fontSize: '10px', cursor: 'pointer', flexShrink: 0 }}>
-              {copiedField === 'link' ? '✓ Link Copied' : 'Copy Link'}
+              {copiedField === 'link' ? '✓ Copied' : 'Copy Link'}
             </button>
           </div>
 
           {transferOrder.status === 'under_review' && (
             <div style={{ background: 'rgba(41,220,255,0.1)', border: '1px solid rgba(41,220,255,0.4)', borderRadius: '10px', padding: '14px', textAlign: 'center' }}>
               <strong style={{ color: '#29dcff', fontSize: '14px' }}>⏳ Under review</strong>
-              <p style={{ color: '#b8d5e6', fontSize: '12px', margin: '6px 0 0', lineHeight: 1.5 }}>
-                We received your screenshot &amp; reference ({transferOrder.transactionRef}). Once verified, your ticket PDF will be emailed to you.
+              <p style={{ color: '#b8d5e6', fontSize: '12px', margin: '6px 0 10px', lineHeight: 1.5 }}>
+                This page checks for updates every 30 seconds. We received your screenshot &amp; reference ({transferOrder.transactionRef}). Once verified, your booking PDF and entry instructions will be emailed to you.
               </p>
+              <a
+                href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(`Hi Faisalabad Times, I need help with my booking ${transferOrder.transferRef || transferOrder.purchaseId} for ${event?.name || 'event'}.`)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ display: 'inline-block', padding: '6px 12px', borderRadius: '6px', background: 'rgba(37,211,102,0.14)', border: '1px solid rgba(37,211,102,0.4)', color: '#86efac', fontSize: '11px', fontWeight: 600, textDecoration: 'none' }}
+              >
+                Need Help? Message Us on WhatsApp
+              </a>
             </div>
           )}
 
           {transferOrder.status === 'correction_requested' && (
-            <div style={{ background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.5)', borderRadius: '10px', padding: '12px', fontSize: '12px', color: '#fde68a' }}>
-              <strong>↩ Correction Requested:</strong> {transferOrder.reviewReason || 'Please upload a clearer screenshot or valid transaction reference.'}
+            <div style={{ background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.5)', borderRadius: '10px', padding: '12px', fontSize: '12px', color: '#fde68a', display: 'grid', gap: '8px' }}>
+              <div><strong>↩ Correction Requested:</strong> {transferOrder.reviewReason || 'Please upload a clearer screenshot or valid transaction reference.'}</div>
+              <a
+                href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(`Hi Faisalabad Times, I received a correction request for booking ${transferOrder.transferRef || transferOrder.purchaseId} (${event?.name || 'event'}).`)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ justifySelf: 'start', display: 'inline-block', padding: '6px 10px', borderRadius: '6px', background: 'rgba(37,211,102,0.14)', border: '1px solid rgba(37,211,102,0.4)', color: '#86efac', fontSize: '11px', fontWeight: 600, textDecoration: 'none' }}
+              >
+                Need Help? Message Us on WhatsApp
+              </a>
             </div>
           )}
 
@@ -550,34 +690,61 @@ export default function EventDetailWhatsApp() {
 
           {transferOrder.status === 'completed' && (
             <div style={{ background: 'rgba(34,197,94,0.12)', border: '1px solid rgba(34,197,94,0.45)', borderRadius: '10px', padding: '14px', fontSize: '12px', color: '#86efac' }}>
-              <strong>✅ Approved &amp; Tickets Issued!</strong>
+              <EventLinks links={event.links}/>
+              {transferOrder.tickets?.some(t=>t.dynamic_qr)&&<p>For entry, open <a style={{color:'inherit'}} href="/my-tickets">My Tickets</a> with your booking email and internet access.</p>}
+              <strong>{transferOrder.tickets?.length ? 'Booking confirmed' : 'Approved. Preparing tickets.'}</strong>
               <p style={{ margin: '6px 0 0', color: '#d1fae5' }}>
-                {transferOrder.tickets?.length || 1} ticket(s) sent to {transferOrder.buyerEmail}.
+                {transferOrder.emailStatus==='failed' ? 'Email delivery failed. Contact support with your reference. Do not pay again.'
+                  : transferOrder.emailStatus==='sent' ? 'Tickets emailed to '+transferOrder.buyerEmail+'.'
+                  : 'Keep your booking reference. If your tickets do not arrive, contact support before placing another order.'}
               </p>
             </div>
           )}
 
           {['awaiting_transfer', 'correction_requested', 'expired'].includes(transferOrder.status) && (
-            <form onSubmit={handleUploadProof} style={{ display: 'grid', gap: '12px' }}>
+            <form onSubmit={handleUploadProof} style={{ display: 'grid', gap: '10px' }}>
               <Field
-                label="Transaction Reference ID *"
+                label="Transaction ID (TID) *"
                 value={txRefInput}
                 onChange={e => setTxRefInput(e.target.value)}
                 placeholder="e.g. TID-987654321"
               />
               <label className="flow-field">
-                <span>Payment Screenshot (JPG / PNG, max 5MB) *</span>
+                <span>Payment Screenshot (JPG / PNG) *</span>
                 <input
-                  type="file"
+                  type="file" required
                   accept="image/jpeg,image/png"
                   onChange={e => setProofFile(e.target.files?.[0] || null)}
                 />
+                <small>Show amount, date &amp; TID clearly.</small>
               </label>
               {formError && <p className="flow-error">{formError}</p>}
-              <button type="submit" className="flow-whatsapp" disabled={uploadingProof}>
-                {uploadingProof ? 'Uploading proof…' : transferOrder.status === 'correction_requested' ? 'Resubmit Corrected Proof →' : 'Submit Payment Proof →'}
+              <button type="submit" className="flow-whatsapp" disabled={uploadingProof || !proofFile || txRefInput.trim().length<3}>
+                {uploadingProof ? 'Uploading…' : transferOrder.status === 'correction_requested' ? 'Resubmit Proof →' : 'Submit Payment Proof →'}
               </button>
             </form>
+          )}
+
+          {['awaiting_transfer', 'correction_requested'].includes(transferOrder.status) && (
+            <button
+              type="button"
+              disabled={uploadingProof}
+              onClick={async () => {
+                try {
+                  await cancelDirectTransfer({ purchaseId: transferOrder.purchaseId, accessToken: transferOrder.accessToken })
+                  setTransferOrder(null)
+                  setTxRefInput('')
+                  setProofFile(null)
+                  setFormError(null)
+                  setSearchParams({}, { replace: true })
+                } catch (err) {
+                  setFormError(err.message)
+                }
+              }}
+              style={{ background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.4)', borderRadius: '8px', padding: '9px', color: '#fca5a5', fontSize: '12px', cursor: 'pointer' }}
+            >
+              Cancel Reservation &amp; Change Tickets
+            </button>
           )}
 
           <button
@@ -601,8 +768,8 @@ export default function EventDetailWhatsApp() {
       </div> : <div className="flow-cart-body">
         <div className="flow-step">1. Ticket choice <b>{selection.category ? `${selection.quantity} × ${selection.category.name}` : 'Not selected'}</b></div>
         <Field label="Full name *" name="name" value={form.name} onChange={event => setForm(current => ({ ...current, name: event.target.value }))} placeholder="e.g. Ahmed Khan" />
-        <Field label="Email address *" name="email" type="email" value={form.email} onChange={event => setForm(current => ({ ...current, email: event.target.value }))} placeholder="tickets@email.com" hint="Your confirmed ticket will be sent here." />
-        <Field label="Phone number" name="phone" type="tel" value={form.phone} onChange={event => setForm(current => ({ ...current, phone: event.target.value }))} placeholder="+92 300 000 0000" />
+        <Field label="Email *" name="email" type="email" value={form.email} onChange={event => setForm(current => ({ ...current, email: event.target.value }))} placeholder="E-tickets sent here" />
+        <Field label="Phone" name="phone" type="tel" value={form.phone} onChange={event => setForm(current => ({ ...current, phone: event.target.value }))} placeholder="+92 300 000 0000" />
         {extraNames.length > 0 && <div className="flow-extra"><p>Additional attendee names *</p>{extraNames.map((name, index) => <input key={index} value={name} onChange={event => setExtraNames(current => current.map((item, itemIndex) => itemIndex === index ? event.target.value : item))} placeholder={`Ticket ${index + 2} — full name`} />)}</div>}
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
           <input
@@ -627,6 +794,8 @@ export default function EventDetailWhatsApp() {
             <button type="button" onClick={() => { setAppliedPromo(null); setPromoInput('') }} style={{ background: 'none', border: 'none', color: '#fca5a5', cursor: 'pointer', fontSize: '11px' }}>Remove</button>
           </div>
         )}
+        {early?.units>0&&<div style={{color:'#67e8f9',fontSize:13,lineHeight:1.6}}>Early bird · {early.units} of {selection.quantity} discounted · Save PKR {early.saving.toLocaleString()}
+          {activeOffer(selection.category)?.until&&<div>Ends {new Date(selection.category.early_offer.until).toLocaleString('en-PK',{timeZone:'Asia/Karachi'})} PKT</div>}</div>}
         <div className="flow-total">{totals ? <><div><span>{selection.quantity} × {selection.category.name}</span><b>PKR {totals.subtotal.toLocaleString()}</b></div>{totals.discountAmount > 0 && <div><span>Discount</span><b>− PKR {totals.discountAmount.toLocaleString()}</b></div>}{promoDiscount > 0 && <div><span>Promo ({appliedPromo.code})</span><b>− PKR {promoDiscount.toLocaleString()}</b></div>}<div><span>Service fee</span><b>PKR {totals.fees.toLocaleString()}</b></div><div className="flow-grand"><span>Total due</span><strong>PKR {orderTotal.toLocaleString()}</strong></div></> : <p>Select a ticket type to see your total.</p>}</div>
         {formError && <p className="flow-error">{formError}</p>}
         {salesClosed ? (
@@ -654,7 +823,8 @@ export default function EventDetailWhatsApp() {
             )}
           </>
         )}
-        <p className="flow-note">No payment is collected here. {event.direct_transfer_enabled ? 'Choose WhatsApp or reserve with Direct Transfer and upload your screenshot.' : 'We send payment instructions in WhatsApp; the verified ticket is then emailed to you.'}</p>
+        {event.dynamic_qr && <p className="flow-note">Live QR entry · Bring phone with internet.</p>}
+        <p className="flow-note">E-tickets are emailed once payment is verified.</p>
 
         <div style={{ borderTop: '1px dashed #255473', paddingTop: '10px', textAlign: 'center' }}>
           <button type="button" onClick={() => setShowLookup(s => !s)} style={{ background: 'none', border: 'none', color: '#8faec2', fontSize: '11px', textDecoration: 'underline', cursor: 'pointer' }}>
@@ -662,10 +832,11 @@ export default function EventDetailWhatsApp() {
           </button>
           {showLookup && (
             <form onSubmit={handleLookupOrder} style={{ display: 'grid', gap: '8px', marginTop: '10px', textAlign: 'left' }}>
+              {lookupMessage && <p role="status">{lookupMessage}</p>}
               <input className="flow-lookup-input" style={{ width: '100%', border: '1px solid #416783', borderRadius: '8px', padding: '9px', background: '#050b14', color: '#fff', fontSize: '12px' }} placeholder="Order Ref (e.g. FT-A1B2C3)" value={lookupRef} onChange={e => setLookupRef(e.target.value)} />
               <input className="flow-lookup-input" type="email" style={{ width: '100%', border: '1px solid #416783', borderRadius: '8px', padding: '9px', background: '#050b14', color: '#fff', fontSize: '12px' }} placeholder="Email used for booking" value={lookupEmail} onChange={e => setLookupEmail(e.target.value)} />
               <button type="submit" disabled={lookupLoading} style={{ border: '1px solid #3a6684', borderRadius: '8px', padding: '9px', background: '#10243a', color: '#fff', fontSize: '12px', cursor: 'pointer' }}>
-                {lookupLoading ? 'Checking…' : 'Open Order'}
+                {lookupLoading ? 'Checking…' : 'Email my private link'}
               </button>
             </form>
           )}
@@ -684,7 +855,11 @@ const ticketFlowCss = `
   @media(max-width:900px){.flow-wrap{grid-template-columns:1fr}.flow-cart{position:static}.flow-info{grid-template-columns:repeat(3,1fr)}}@media(max-width:600px){.flow-page{padding-top:84px;overflow-x:hidden}.flow-hero{height:215px;border-bottom:4px solid #080609;box-shadow:0 -16px 28px rgba(0,0,0,.78)}.flow-hero::after{position:absolute;z-index:1;top:0;right:0;left:0;height:48px;content:'';background:linear-gradient(180deg,rgba(0,0,0,.84),rgba(0,0,0,0));pointer-events:none}.flow-hero>button{top:13px;left:13px;padding:7px 11px;font-size:11px}.flow-hero>span{left:15px;bottom:13px;font-size:8px}.flow-wrap{padding-top:19px;padding-bottom:45px;gap:24px}.flow-event-title h1{font-size:2.35rem}.flow-event-title>div{display:grid;gap:5px;margin-top:10px;font-size:11px}.flow-tabs{margin:18px 0 13px;padding:4px}.flow-tabs a{padding:8px 4px;font-size:11px}.flow-info{grid-template-columns:1fr;gap:6px}.flow-info>div{display:flex;min-height:0;align-items:center;justify-content:space-between;padding:11px 13px}.flow-info strong{margin:0;font-size:11px;text-align:right}.flow-section{margin-top:27px}.flow-section h2{font-size:1.7rem}.flow-ticket-row{grid-template-columns:18px 1fr auto;gap:9px;padding:12px}.flow-ticket-copy strong,.flow-ticket-price{font-size:12px}.flow-ticket-copy small,.flow-ticket-price small{font-size:9px}.flow-quantity{padding:11px}.flow-stepper button,.flow-stepper b{width:31px;height:31px}.flow-cart{border-radius:14px}.flow-cart-top{padding:16px 17px}.flow-cart-body{gap:13px;padding:16px}.flow-field input,.flow-extra input{font-size:16px}.flow-whatsapp{padding:14px}.flow-note{font-size:10px}}
   #tickets, #details { scroll-margin-top: 104px; }
   /* ── Share button ── */
-  .flow-hero-actions { position:absolute; z-index:3; top:24px; right:24px; }
+  .flow-hero>div.flow-hero-actions { position:absolute; z-index:3; inset:24px 24px auto auto; width:auto;height:auto;background:none; }
+  .flow-ticket-price small s{color:#a2b5c8}
+  .flow-hero>div.flow-hero-actions .flow-share-btn{position:static}
+  .flow-hero>div:first-child{background:radial-gradient(ellipse at 75% 0%,#074460,transparent 72%),repeating-radial-gradient(circle at 90% 10%,#143853 0 1px,#081724 2px 18px)}
+
   .flow-share-btn { position:static; border:1px solid rgba(255,255,255,.22); border-radius:999px; padding:9px 14px; background:rgba(9,7,13,.78); color:#fff; font:600 12px 'DM Sans',sans-serif; cursor:pointer; backdrop-filter:blur(6px); transition:background .18s,border-color .18s; }
   .flow-share-btn:hover { background:rgba(41,220,255,.15); border-color:var(--f-blue); color:var(--f-blue); }
   /* ── Countdown cell in flow-info ── */
@@ -693,5 +868,27 @@ const ticketFlowCss = `
   .flow-order-ref { margin:14px 0; border:1px solid rgba(41,220,255,.3); border-radius:10px; padding:12px 16px; background:rgba(41,220,255,.07); text-align:center; }
   .flow-order-ref p { margin:0 0 4px; color:#a9f4ff; font-size:9px; font-weight:800; letter-spacing:.13em; text-transform:uppercase; }
   .flow-order-ref strong { color:#fff; font-family:'Bebas Neue',Impact,sans-serif; font-size:1.6rem; letter-spacing:.1em; }
-  @media(max-width:600px){.flow-hero-actions{top:13px;right:13px}.flow-share-btn{padding:7px 11px;font-size:11px}}
+  @media(max-width:600px){.flow-hero>div.flow-hero-actions{top:13px;right:13px}.flow-share-btn{padding:7px 11px;font-size:11px}}
 `
+
+async function prepareProof(file) {
+  if (!['image/png','image/jpeg'].includes(file.type) || file.size>16000000) {
+    if (file.size<=4*1024*1024) return file
+    throw new Error('Please select a smaller JPG or PNG (under 4 MB).')
+  }
+  // Compress any screenshot > 350 KB client-side to save buyer mobile data & Supabase Storage
+  if (file.size <= 350 * 1024 || !window.createImageBitmap) return file
+  const image=await createImageBitmap(file)
+  const canvas=document.createElement('canvas')
+  const scale=Math.min(1,1600/Math.max(image.width,image.height))
+  canvas.width=Math.round(image.width*scale)
+  canvas.height=Math.round(image.height*scale)
+  const ctx=canvas.getContext('2d')
+  ctx.fillStyle='#fff'
+  ctx.fillRect(0,0,canvas.width,canvas.height)
+  ctx.drawImage(image,0,0,canvas.width,canvas.height)
+  image.close()
+  const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.78))
+  if (!blob || blob.size>4*1024*1024) throw new Error('Please select a screenshot under 4 MB.')
+  return new File([blob],'proof.jpg',{type:'image/jpeg'})
+}

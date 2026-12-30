@@ -3,19 +3,21 @@ import { useNavigate }                                    from 'react-router-dom
 import { loginAdminKey, setStoredSession }                from '../lib/api'
 
 export default function Login() {
+  const [code,setCode]=useState('')
   const [key,     setKey]     = useState('')
   const [loading, setLoading] = useState(false)
   const [error,   setError]   = useState(null)
   const navigate              = useNavigate()
 
   async function handleLogin() {
+    if (loading) return
     if (!key.trim()) return setError('Please enter your admin key.')
 
     setLoading(true)
     setError(null)
 
     try {
-      const session = await loginAdminKey(key.trim())
+      const session = await loginAdminKey(key.trim(),code)
       if (!session?.sessionToken) {
         setError('Invalid key. Please try again.')
         setLoading(false)
@@ -161,6 +163,12 @@ export default function Login() {
             />
           </div>
 
+          <label style={{display:'block',fontSize:13,marginBottom:18,color:'var(--gray-light)'}}>
+            Authenticator code (if enabled)
+            <input className="input" style={{marginTop:8}} autoComplete="one-time-code"
+              inputMode="numeric" placeholder="6 digits" maxLength={6} value={code}
+              onChange={e=>setCode(e.target.value.replace(/[^0-9]/g,''))} onKeyDown={handleKeyDown}/>
+          </label>
           {/* Error */}
           {error && (
             <div style={{

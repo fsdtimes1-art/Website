@@ -1,10 +1,13 @@
+const {quote}=require('../services/pricing')
 const express  = require('express');
 const router   = express.Router();
 const crypto   = require('crypto');
-const multer   = require('multer');
+const {receiveProof,cleanProof}=require('../services/paymentProof');
+const {notifyOrder}=require('../services/orderAlerts');
+router.use((_req,res,next)=>{res.set('Cache-Control','no-store');next()});
 const supabase = require('../lib/supabase');
 const { generateTicketsAndSendEmails } = require('../services/ticketService');
-const { reserveSeatsAtomic, releaseSeatsAtomic, expireUnpaidHolds } = require('../services/inventoryService');
+const { expireUnpaidHolds } = require('../services/inventoryService');
 const { createRateLimiter } = require('../lib/rateLimit');
 
 const reserveLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 8, message: 'Too many reservation attempts. Please wait a few minutes.' });
@@ -12,27 +15,6 @@ const lookupLimiter  = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 15, me
 const promoLimiter   = createRateLimiter({ windowMs: 5 * 60 * 1000, max: 20, message: 'Too many promo attempts. Please wait a moment.' });
 
 const HOLD_MINUTES = Number(process.env.TRANSFER_HOLD_MINUTES || 30);
-
-const proofUpload = multer({
-  storage: multer.memoryStorage(),
-  limits:  { fileSize: 5 * 1024 * 1024 }, // 5 MB max
-});
-
-function detectImageType(buffer) {
-  if (!buffer || buffer.length < 8) return null;
-  // JPEG magic bytes: FF D8 FF
-  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-    return { mime: 'image/jpeg', ext: 'jpg' };
-  }
-  // PNG magic bytes: 89 50 4E 47 0D 0A 1A 0A
-  if (
-    buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
-    buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
-  ) {
-    return { mime: 'image/png', ext: 'png' };
-  }
-  return null;
-}
 
 function isDirectTransferConfigured(ev) {
   return Boolean(
@@ -56,15 +38,35 @@ function feesFor(category, quantity) {
 }
 
 // Must mirror client/src/lib/api.js computeDiscountAmount
-function discountFor(subtotal, discounts = []) {
-  const amount = (discounts || []).reduce((sum, d) => {
+function discountFor(subtotal, discounts = [], event = null, qty = 1) {
+  let amount = (discounts || []).reduce((sum, d) => {
     const val = Number(d.value) || 0;
     return sum + (d.type === 'percent' ? (subtotal * val / 100) : val);
   }, 0);
+  const gMin = Number(event?.group_min_qty || 0);
+  const gPct = Number(event?.group_discount_percent || 0);
+  if (gMin >= 2 && gPct > 0 && gPct <= 100 && Number(qty || 1) >= gMin) {
+    amount += Math.round((subtotal * gPct) / 100);
+  }
   return Math.min(amount, subtotal);
 }
 
-async function resolvePromo(eventId, rawCode, afterEventDiscountSubtotal, claim = false) {
+async function isBlockedBuyer(email, phone) {
+  const checks = [];
+  const e = String(email || '').trim().toLowerCase();
+  const p = String(phone || '').replace(/\D/g, '').slice(-10);
+  if (e) checks.push(e);
+  if (p && p.length >= 7) checks.push(p);
+  if (!checks.length) return false;
+  try {
+    const { data } = await supabase.from('ft_blocklist').select('id').in('identifier', checks).limit(1);
+    return Boolean(data && data.length > 0);
+  } catch {
+    return false;
+  }
+}
+
+async function resolvePromo(eventId, rawCode, afterEventDiscountSubtotal, qty = 1) {
   const code = String(rawCode || '').trim().toUpperCase();
   if (!code) return { ok: true, promo: null, promoDiscount: 0 };
 
@@ -75,22 +77,19 @@ async function resolvePromo(eventId, rawCode, afterEventDiscountSubtotal, claim 
 
   if (error) return { ok: false, error: error.message };
 
-  const match = (promos || []).find(
+  const match = (promos || []).sort((a,b)=>Number(!!b.event_id)-Number(!!a.event_id)).find(
     (p) => String(p.code || '').trim().toUpperCase() === code && (!p.event_id || p.event_id === eventId)
   );
   if (!match) return { ok: false, error: `Promo code "${code}" is invalid for this event` };
   if (match.expires_at && new Date(match.expires_at).getTime() <= Date.now()) {
     return { ok: false, error: `Promo code "${code}" has expired` };
   }
+  const minQty = Math.max(1, Number(match.min_quantity || 1));
+  if (Number(qty || 1) < minQty) {
+    return { ok: false, error: `Promo code "${code}" requires at least ${minQty} ticket(s)` };
+  }
   if (match.max_uses != null && Number(match.used_count || 0) >= Number(match.max_uses)) {
     return { ok: false, error: `Promo code "${code}" has reached its usage limit` };
-  }
-
-  if (claim) {
-    const { data: claimed, error: cErr } = await supabase.rpc('claim_promo_code', { p_promo_id: match.id });
-    if (cErr || !claimed || claimed.length === 0) {
-      return { ok: false, error: `Promo code "${code}" is no longer available` };
-    }
   }
 
   const rawVal = Number(match.discount_value || 0);
@@ -117,16 +116,16 @@ router.post('/validate-promo', promoLimiter, async (req, res) => {
     if (categoryId) {
       const { data: cat } = await supabase
         .from('seat_categories')
-        .select('price, events(discounts)')
+        .select('*, events(*)')
         .eq('id', categoryId)
         .maybeSingle();
       if (cat) {
-        const sub = Number(cat.price) * Number(quantity || 1);
-        const evDisc = discountFor(sub, cat.events?.discounts || []);
+        const sub = quote(cat,Number(quantity||1)).subtotal;
+        const evDisc = discountFor(sub, cat.events?.discounts || [], cat.events, Number(quantity || 1));
         afterEventSubtotal = Math.max(sub - evDisc, 0);
       }
     }
-    const result = await resolvePromo(eventId, code, afterEventSubtotal, false);
+    const result = await resolvePromo(eventId, code, afterEventSubtotal, Number(quantity || 1));
     if (!result.ok) return res.status(400).json({ error: result.error });
     res.json({
       valid: true,
@@ -142,6 +141,7 @@ router.post('/validate-promo', promoLimiter, async (req, res) => {
 
 // POST /api/payments/create-checkout
 router.post('/create-checkout', async (req, res) => {
+  if (process.env.ENABLE_LEGACY_GATEWAY !== 'true') return res.sendStatus(404);
   try {
     const { eventId, categoryId, quantity, buyerName, buyerEmail, buyerPhone, ticketNames } = req.body;
 
@@ -162,6 +162,7 @@ router.post('/create-checkout', async (req, res) => {
     if (catError || !category) {
       return res.status(404).json({ error: 'Category not found' });
     }
+    if (category.event_id!==eventId || !category.events?.is_active) return res.status(400).json({error:'Event or category unavailable'});
     if (category.events && category.events.whatsapp_enabled === false) {
       return res.status(400).json({ error: 'WhatsApp checkout is disabled for this event' });
     }
@@ -269,12 +270,13 @@ router.post('/create-checkout', async (req, res) => {
 // POST /api/payments/create-whatsapp-order
 // Creates a pending purchase with no payment gateway involved.
 // Admin verifies manually after receiving payment via WhatsApp.
-router.post('/create-whatsapp-order', async (req, res) => {
+router.post('/create-whatsapp-order', reserveLimiter, async (req, res) => {
   try {
     const { eventId, categoryId, quantity, buyerName, buyerEmail, buyerPhone, ticketNames, promoCode } = req.body;
     const qty = Number(quantity);
+    if (!Number.isSafeInteger(qty) || qty<1) return res.status(400).json({error:'Invalid quantity'});
 
-    if (!eventId || !categoryId || !qty || qty < 1 || qty > 10 || !buyerName || !buyerEmail) {
+    if (!eventId || !categoryId || !qty || qty < 1 || qty > 50 || !buyerName || !buyerEmail) {
       return res.status(400).json({ error: 'Missing or invalid required fields' });
     }
 
@@ -291,6 +293,7 @@ router.post('/create-whatsapp-order', async (req, res) => {
     if (catError || !category) {
       return res.status(404).json({ error: 'Category not found' });
     }
+    if (category.event_id!==eventId || !category.events?.is_active) return res.status(400).json({error:'Event or category unavailable'});
     if (category.events && category.events.whatsapp_enabled === false) {
       return res.status(400).json({ error: 'WhatsApp checkout is disabled for this event' });
     }
@@ -307,10 +310,15 @@ router.post('/create-whatsapp-order', async (req, res) => {
       return res.status(400).json({ error: `Only ${available} seat(s) available` });
     }
 
-    const subtotal       = Number(category.price) * qty;
-    const discountAmount = discountFor(subtotal, category.events.discounts);
+    if (await isBlockedBuyer(buyerEmail, buyerPhone)) {
+      return res.status(403).json({ error: 'Booking unavailable for this contact. Please contact support.' });
+    }
+    const {subtotal,units,saving}=quote(category,qty)
+    if(req.body.expectedSubtotal!=null && Math.abs(Number(req.body.expectedSubtotal)-subtotal)>0.001)
+      return res.status(409).json({error:'Ticket price changed. Refresh and review your new total.'});
+    const discountAmount = discountFor(subtotal, category.events.discounts, category.events, qty);
     const afterEvDisc    = Math.max(subtotal - discountAmount, 0);
-    const promoRes       = await resolvePromo(eventId, promoCode, afterEvDisc, true);
+    const promoRes       = await resolvePromo(eventId, promoCode, afterEvDisc, qty);
     if (!promoRes.ok) {
       return res.status(400).json({ error: promoRes.error });
     }
@@ -327,15 +335,21 @@ router.post('/create-whatsapp-order', async (req, res) => {
         quantity:       qty,
         total_amount:   totalAmount,
         status:         'whatsapp_pending',
+        alert_id: crypto.randomUUID(), alert_status:'pending',
         ticket_names:   ticketNames.map(n => n.trim()),
-        promo_code:     promoRes.promoCode || null,
+        managed_checkout: true, early_units:units, early_saving:saving,
+        claimed_promo_id: promoRes.promo?.id || null,
+        promo_code: promoRes.promoCode || null,
         promo_discount: promoRes.promoDiscount || 0,
+        utm_source: String(req.body?.utmSource || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || null,
       })
       .select()
       .single();
 
+    if (purchaseError?.code==='P0001') return res.status(409).json({error:purchaseError.message});
     if (purchaseError) throw purchaseError;
 
+    await notifyOrder(purchase);
     res.json({ purchaseId: purchase.id, totalAmount, promoDiscount: promoRes.promoDiscount || 0 });
   } catch (err) {
     console.error('WhatsApp order error:', err);
@@ -354,6 +368,7 @@ router.post('/direct-transfer/reserve', reserveLimiter, async (req, res) => {
 
     const { eventId, categoryId, quantity, buyerName, buyerEmail, buyerPhone, ticketNames, promoCode } = req.body;
     const qty = Number(quantity);
+    if (!Number.isSafeInteger(qty) || qty<1) return res.status(400).json({error:'Invalid quantity'});
 
     if (!eventId || !categoryId || !qty || qty < 1 || qty > 50 || !buyerName || !buyerEmail) {
       return res.status(400).json({ error: 'Missing or invalid required fields' });
@@ -390,19 +405,19 @@ router.post('/direct-transfer/reserve', reserveLimiter, async (req, res) => {
       return res.status(400).json({ error: 'Direct transfer is not enabled for this event' });
     }
 
-    // Validate promo code before reserving seats
-    const subtotal       = Number(category.price) * qty;
-    const discountAmount = discountFor(subtotal, event.discounts);
-    const afterEvDisc    = Math.max(subtotal - discountAmount, 0);
-    const promoRes       = await resolvePromo(eventId, promoCode, afterEvDisc, true);
-    if (!promoRes.ok) {
-      return res.status(400).json({ error: promoRes.error });
+    if (await isBlockedBuyer(buyerEmail, buyerPhone)) {
+      return res.status(403).json({ error: 'Booking unavailable for this contact. Please contact support.' });
     }
 
-    // Atomic seat reservation
-    const reservation = await reserveSeatsAtomic(categoryId, qty);
-    if (!reservation.ok) {
-      return res.status(400).json({ error: reservation.error });
+    // Validate promo code before reserving seats
+    const {subtotal,units,saving}=quote(category,qty)
+    if(req.body.expectedSubtotal!=null && Math.abs(Number(req.body.expectedSubtotal)-subtotal)>0.001)
+      return res.status(409).json({error:'Ticket price changed. Refresh and review your new total.'});
+    const discountAmount = discountFor(subtotal, event.discounts, event, qty);
+    const afterEvDisc    = Math.max(subtotal - discountAmount, 0);
+    const promoRes       = await resolvePromo(eventId, promoCode, afterEvDisc, qty);
+    if (!promoRes.ok) {
+      return res.status(400).json({ error: promoRes.error });
     }
 
     const fees           = feesFor(category, qty);
@@ -421,7 +436,7 @@ router.post('/direct-transfer/reserve', reserveLimiter, async (req, res) => {
       eventName:      event.name,
       categoryName:   category.name,
       quantity:       qty,
-      subtotal,
+      subtotal, earlyUnits:units, earlySaving:saving,
       discountAmount,
       promoCode:      promoRes.promoCode || null,
       promoDiscount:  promoRes.promoDiscount || 0,
@@ -445,15 +460,18 @@ router.post('/direct-transfer/reserve', reserveLimiter, async (req, res) => {
         transfer_ref:                   transferRef,
         hold_expires_at:                holdExpiresAt,
         transfer_instructions_snapshot: instructionsSnapshot,
-        promo_code:                     promoRes.promoCode || null,
+        managed_checkout: true, early_units:units, early_saving:saving,
+        claimed_promo_id: promoRes.promo?.id || null,
+        promo_code: promoRes.promoCode || null,
         promo_discount:                 promoRes.promoDiscount || 0,
+        utm_source:                     String(req.body?.utmSource || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || null,
         added_by:                       'direct_transfer',
       })
       .select()
       .single();
 
     if (purchaseError) {
-      await releaseSeatsAtomic(categoryId, qty);
+      if (purchaseError.code==='P0001') return res.status(400).json({error:purchaseError.message});
       throw purchaseError;
     }
 
@@ -479,6 +497,7 @@ router.post('/claim-free', reserveLimiter, async (req, res) => {
 
     const { eventId, categoryId, quantity, buyerName, buyerEmail, buyerPhone, ticketNames, promoCode } = req.body;
     const qty = Number(quantity);
+    if (!Number.isSafeInteger(qty) || qty<1) return res.status(400).json({error:'Invalid quantity'});
 
     if (!eventId || !categoryId || !qty || qty < 1 || qty > 50 || !buyerName || !buyerEmail) {
       return res.status(400).json({ error: 'Missing or invalid required fields' });
@@ -510,26 +529,18 @@ router.post('/claim-free', reserveLimiter, async (req, res) => {
       return res.status(400).json({ error: `Maximum ${maxPerOrder} ticket(s) allowed per order` });
     }
 
-    const subtotal       = Number(category.price) * qty;
+    const {subtotal,units,saving}=quote(category,qty)
+    if(req.body.expectedSubtotal!=null && Math.abs(Number(req.body.expectedSubtotal)-subtotal)>0.001)
+      return res.status(409).json({error:'Ticket price changed. Refresh and review your new total.'});
     const discountAmount = discountFor(subtotal, event.discounts);
     const afterEvDisc    = Math.max(subtotal - discountAmount, 0);
-    const promoRes       = await resolvePromo(eventId, promoCode, afterEvDisc, false);
+    const promoRes       = await resolvePromo(eventId, promoCode, afterEvDisc, qty);
     if (!promoRes.ok) return res.status(400).json({ error: promoRes.error });
 
     const fees        = feesFor(category, qty);
     const totalAmount = Math.max(afterEvDisc - promoRes.promoDiscount, 0) + fees;
     if (totalAmount > 0) {
       return res.status(400).json({ error: `Order total is PKR ${totalAmount} — payment is required.` });
-    }
-
-    // Claim promo & reserve seats atomically
-    if (promoCode) {
-      const claimRes = await resolvePromo(eventId, promoCode, afterEvDisc, true);
-      if (!claimRes.ok) return res.status(400).json({ error: claimRes.error });
-    }
-    const reservation = await reserveSeatsAtomic(categoryId, qty);
-    if (!reservation.ok) {
-      return res.status(400).json({ error: reservation.error });
     }
 
     const accessToken = crypto.randomBytes(24).toString('hex');
@@ -549,15 +560,18 @@ router.post('/claim-free', reserveLimiter, async (req, res) => {
         ticket_names:   ticketNames.map(n => n.trim()),
         access_token:   accessToken,
         transfer_ref:   transferRef,
-        promo_code:     promoRes.promoCode || null,
+        managed_checkout: true, early_units:units, early_saving:saving,
+        claimed_promo_id: promoRes.promo?.id || null,
+        promo_code: promoRes.promoCode || null,
         promo_discount: promoRes.promoDiscount || 0,
+        utm_source: String(req.body?.utmSource || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || null,
         added_by:       'free_claim',
       })
       .select()
       .single();
 
     if (purchaseError) {
-      await releaseSeatsAtomic(categoryId, qty);
+      if (purchaseError.code==='P0001') return res.status(400).json({error:purchaseError.message});
       throw purchaseError;
     }
 
@@ -589,36 +603,12 @@ router.post('/claim-free', reserveLimiter, async (req, res) => {
 });
 
 // POST /api/payments/direct-transfer/:id/proof
-router.post('/direct-transfer/:id/proof', lookupLimiter, (req, res, next) => {
-  proofUpload.single('screenshot')(req, res, (err) => {
-    if (err) {
-      if (err.code === 'LIMIT_FILE_SIZE') {
-        return res.status(400).json({ error: 'Screenshot must be 5 MB or smaller' });
-      }
-      return res.status(400).json({ error: err.message });
-    }
-    next();
-  });
-}, async (req, res) => {
+router.post('/direct-transfer/:id/proof', lookupLimiter, receiveProof, async (req, res) => {
   try {
-    const token = String(req.body.accessToken || req.query.token || '').trim();
-    const transactionRef = String(req.body.transactionRef || '').trim();
-
-    if (!token) {
-      return res.status(403).json({ error: 'Private access token required' });
-    }
-    if (!transactionRef || transactionRef.length < 3) {
-      return res.status(400).json({ error: 'Valid transaction reference ID is required' });
-    }
-    if (!req.file || !req.file.buffer) {
-      return res.status(400).json({ error: 'Payment screenshot (JPG or PNG) is required' });
-    }
-
-    const imgType = detectImageType(req.file.buffer);
-    if (!imgType) {
-      return res.status(400).json({ error: 'Invalid image file. Only genuine JPG or PNG screenshots are allowed.' });
-    }
-
+    const token=String(req.body.accessToken || '').trim();
+    const transactionRef=req.paymentRef;
+    if(!token) return res.status(403).json({error:'Private access token required'});
+    await expireUnpaidHolds();
     const { data: purchase, error: pErr } = await supabase
       .from('purchases')
       .select('*')
@@ -638,26 +628,18 @@ router.post('/direct-transfer/:id/proof', lookupLimiter, (req, res, next) => {
       return res.status(400).json({ error: 'This booking was rejected. Please place a new order.' });
     }
 
-    // Handle late submission if hold already expired
-    let lateSubmission = Boolean(purchase.late_submission);
-    if (purchase.status === 'expired') {
-      const reReserve = await reserveSeatsAtomic(purchase.category_id, purchase.quantity || 1);
-      if (!reReserve.ok) {
-        lateSubmission = true;
-        return res.status(409).json({
-          error: 'Your reservation hold expired and those seats were sold. Please contact support with your transfer reference for a refund or alternative.',
-          expired: true,
-        });
-      }
-      lateSubmission = true;
-    }
-
-    const storagePath = `proofs/${purchase.id}-${Date.now()}.${imgType.ext}`;
+    if (!['awaiting_transfer','correction_requested','expired'].includes(purchase.status))
+      return res.status(409).json({error:'Proof is already under review. Refresh your order.'});
+    const cleanImage=await cleanProof(req.file.buffer);
+    if(!cleanImage) return res.status(400).json({error:'Please select a readable JPG or PNG under 20 megapixels.'});
+    const imgType={ext:'jpg',mime:'image/jpeg'};
+    const lateSubmission = purchase.status==='expired' || Boolean(purchase.late_submission);
+    const storagePath = 'proofs/'+purchase.id+'-'+crypto.randomUUID()+'.'+imgType.ext;
     const { error: upErr } = await supabase.storage
       .from('payment-proofs')
-      .upload(storagePath, req.file.buffer, {
+      .upload(storagePath, cleanImage, {
         contentType: imgType.mime,
-        upsert:      true,
+        upsert:      false,
       });
 
     if (upErr) throw upErr;
@@ -666,19 +648,26 @@ router.post('/direct-transfer/:id/proof', lookupLimiter, (req, res, next) => {
       .from('purchases')
       .update({
         status:             'under_review',
+        alert_id:crypto.randomUUID(), alert_status:'pending',
         transaction_ref:    transactionRef,
         proof_storage_path: storagePath,
+        proof_digest:crypto.createHash('sha256').update(cleanImage).digest('hex'),
         proof_mime_type:    imgType.mime,
         proof_submitted_at: new Date().toISOString(),
         review_reason:      null,
         late_submission:    lateSubmission,
       })
-      .eq('id', purchase.id)
-      .select()
-      .single();
+      .eq('id', purchase.id).eq('status',purchase.status)
+      .select().maybeSingle();
 
-    if (updErr) throw updErr;
+    if (updErr || !updated) {
+      // Avoid deleting a stored receipt if the result of a remote commit is unknown.
+      if(!updErr || ['23505','P0001'].includes(updErr.code))
+        await supabase.storage.from('payment-proofs').remove([storagePath]);
+      return res.status(409).json({error:'Order changed or seats or discount unavailable. Refresh before retrying. If paid, contact support with your reference.'});
+    }
 
+    await notifyOrder(updated);
     res.json({
       purchaseId:     updated.id,
       status:         updated.status,
@@ -692,17 +681,51 @@ router.post('/direct-transfer/:id/proof', lookupLimiter, (req, res, next) => {
   }
 });
 
-// GET /api/payments/order/:id — private order tracking (requires token or verified email)
-router.get('/order/:id', async (req, res) => {
+// POST /api/payments/direct-transfer/:id/cancel — allow buyer to cancel unpaid reservation & free seats immediately
+router.post('/direct-transfer/:id/cancel', lookupLimiter, async (req, res) => {
   try {
-    await expireUnpaidHolds();
+    const token = String(req.body?.accessToken || '').trim();
+    if (!token) return res.status(403).json({ error: 'Private access token required' });
 
-    const token = String(req.query.token || '').trim();
-    const email = String(req.query.email || '').trim().toLowerCase();
+    const { data: purchase, error: pErr } = await supabase
+      .from('purchases')
+      .select('id, status, access_token')
+      .eq('id', req.params.id)
+      .single();
+
+    if (pErr || !purchase) return res.status(404).json({ error: 'Booking not found' });
+    if (purchase.access_token !== token) return res.status(403).json({ error: 'Invalid access token for this booking' });
+    if (!['awaiting_transfer', 'correction_requested'].includes(purchase.status)) {
+      return res.status(409).json({ error: 'Only unpaid or correction-pending reservations can be cancelled.' });
+    }
+
+    const { data: updated, error: updErr } = await supabase
+      .from('purchases')
+      .update({ status: 'expired', review_reason: 'Cancelled by buyer' })
+      .eq('id', purchase.id)
+      .eq('status', purchase.status)
+      .select('id, status')
+      .maybeSingle();
+
+    if (updErr || !updated) {
+      return res.status(409).json({ error: 'Reservation status changed. Refresh and check again.' });
+    }
+    res.json({ ok: true, purchaseId: updated.id, status: updated.status });
+  } catch (err) {
+    console.error('Cancel reservation error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/payments/order/:id — private order tracking (requires token)
+router.get('/order/:id', lookupLimiter, async (req, res) => {
+  try {
+    res.set('Cache-Control','no-store');
+    const token = String(req.headers.authorization || '').replace(/^Bearer /,'').trim();
 
     const { data: purchase, error } = await supabase
       .from('purchases')
-      .select('*, events(name, date, venue), tickets(id, seat_number, buyer_name, qr_code, scanned, voided)')
+      .select('*, events(name, date, venue), tickets(id, seat_number, buyer_name, dynamic_qr, qr_code, scanned, voided)')
       .eq('id', req.params.id)
       .single();
 
@@ -710,18 +733,27 @@ router.get('/order/:id', async (req, res) => {
       return res.status(404).json({ error: 'Order not found' });
     }
 
-    const tokenOk = Boolean(token && purchase.access_token && token === purchase.access_token);
-    const emailOk = Boolean(email && purchase.buyer_email && email === purchase.buyer_email.toLowerCase());
-    if (!tokenOk && !emailOk) {
-      return res.status(403).json({ error: 'Private order token or verified email is required' });
+    const tokenOk = Boolean(
+      token && purchase.access_token &&
+      crypto.timingSafeEqual(crypto.createHash('sha256').update(token).digest(), crypto.createHash('sha256').update(String(purchase.access_token)).digest())
+    );
+    if (!tokenOk) {
+      return res.status(403).json({ error: 'Private order token is required' });
     }
 
+    if (['awaiting_transfer','correction_requested'].includes(purchase.status) && Date.parse(purchase.hold_expires_at)<=Date.now()) {
+      await expireUnpaidHolds();
+      const {data:current,error:readError}=await supabase.from('purchases').select('status').eq('id',purchase.id).single();
+      if(readError) throw readError;
+      if(current.status==='expired') purchase.status='expired';
+    }
     res.json({
       purchaseId:     purchase.id,
       transferRef:    purchase.transfer_ref,
       status:         purchase.status,
       buyerName:      purchase.buyer_name,
       buyerEmail:     purchase.buyer_email,
+      emailStatus:    purchase.email_status,
       quantity:       purchase.quantity,
       totalAmount:    purchase.total_amount,
       holdExpiresAt:  purchase.hold_expires_at,
@@ -731,7 +763,8 @@ router.get('/order/:id', async (req, res) => {
       lateSubmission: purchase.late_submission,
       instructions:   purchase.transfer_instructions_snapshot,
       event:          purchase.events,
-      tickets:        purchase.status === 'completed' ? (purchase.tickets || []) : [],
+      tickets:        purchase.status === 'completed' ? (purchase.tickets || []).map(
+        ({live_qr_hash,live_qr_expires_at,qr_code,...ticket})=>ticket.dynamic_qr?ticket:{...ticket,qr_code}) : [],
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -751,7 +784,7 @@ router.post('/order/lookup', lookupLimiter, async (req, res) => {
 
     const { data: candidates, error } = await supabase
       .from('purchases')
-      .select('id, transfer_ref, access_token, buyer_email, status')
+      .select('id, transfer_ref, access_token, buyer_email, event_id')
       .eq('buyer_email', email);
 
     if (error) throw error;
@@ -762,16 +795,15 @@ router.post('/order/lookup', lookupLimiter, async (req, res) => {
       (p.transfer_ref && p.transfer_ref.toLowerCase() === orderRef.toLowerCase())
     );
 
-    if (!match) {
-      return res.status(404).json({ error: 'No matching order found for that reference and email' });
+    if (match?.access_token) {
+      const base = process.env.CLIENT_URL || 'http://localhost:5173';
+      const url = new URL('/events/'+match.event_id,base);
+      url.hash = new URLSearchParams({order:match.id,token:match.access_token}).toString();
+      try {
+        await require('../services/emailService').sendOrderLink(match.buyer_email,url.href);
+      } catch { console.error('Order recovery delivery failed'); }
     }
-
-    res.json({
-      purchaseId:  match.id,
-      accessToken: match.access_token,
-      transferRef: match.transfer_ref,
-      status:      match.status,
-    });
+    res.set('Cache-Control','no-store').json({message:'If the details match, a private link will arrive by email. Check spam or contact support if it does not arrive.'});
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -780,6 +812,7 @@ router.post('/order/lookup', lookupLimiter, async (req, res) => {
 
 // GET /api/payments/session/:id — used by PaymentSuccess page
 router.get('/session/:id', async (req, res) => {
+  if(process.env.ENABLE_LEGACY_GATEWAY!=='true') return res.sendStatus(404);
   try {
     const { data: purchase, error } = await supabase
       .from('purchases')
@@ -793,12 +826,11 @@ router.get('/session/:id', async (req, res) => {
 
     res.json({
       status:        purchase.status === 'completed' ? 'COMPLETED' : 'PENDING',
-      customerEmail: purchase.buyer_email,
+
       amount:        purchase.total_amount,
       metadata: {
         purchaseId: purchase.id,
-        buyerName:  purchase.buyer_name,
-        buyerEmail: purchase.buyer_email,
+
         eventId:    purchase.event_id,
       },
     });
@@ -811,6 +843,7 @@ router.get('/session/:id', async (req, res) => {
 // POST /api/payments/webhook
 // Lemon Squeezy calls this after payment — needs raw body (set in index.js)
 router.post('/webhook', async (req, res) => {
+  if (process.env.ENABLE_LEGACY_GATEWAY !== 'true') return res.sendStatus(404);
   const secret    = process.env.LEMONSQUEEZY_WEBHOOK_SECRET;
   const signature = String(req.headers['x-signature'] || '');
 

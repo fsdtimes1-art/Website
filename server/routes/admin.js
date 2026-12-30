@@ -1,15 +1,15 @@
 const express  = require('express');
 const router   = express.Router();
 const multer   = require('multer');
-const { v4: uuidv4 } = require('uuid');
+const {receiveProof,cleanProof}=require('../services/paymentProof');
 const supabase = require('../lib/supabase');
 const { createSession, revokeSession, extractToken, adminAuth, requireAdmin, checkLoginLockout, recordLoginFailure, clearLoginFailures } = require('../lib/auth');
 const { getClientIp } = require('../lib/rateLimit');
 const { generateTicketsAndSendEmails } = require('../services/ticketService');
-const { generateSeparateTicketPDFsZip, generateTicketPDF, generateInvoicePDF } = require('../services/pdfService');
+const { generateSeparateTicketPDFsZip } = require('../services/pdfService');
 const { generateEventPassPDF, generateEventPassZip } = require('../services/passService');
-const { sendOnSpotInvoiceEmail, sendCorrectionRequestEmail, sendTransferRejectionEmail, sendWaitlistAvailableEmail } = require('../services/emailService');
-const { reserveSeatsAtomic, releaseSeatsAtomic, releasePromoCode, expireUnpaidHolds } = require('../services/inventoryService');
+const { sendCorrectionRequestEmail, sendTransferRejectionEmail, sendWaitlistAvailableEmail, sendPostEventRecapEmail, sendEventPromoEmail } = require('../services/emailService');
+const { expireUnpaidHolds } = require('../services/inventoryService');
 
 const uploadPassTemplate = multer({
   storage: multer.memoryStorage(),
@@ -19,6 +19,7 @@ const uploadPassTemplate = multer({
 // ============================================================
 // AUTH — short-lived, revocable server sessions
 // ============================================================
+router.use((_req,res,next)=>{res.set('Cache-Control','no-store');next()});
 router.post('/login', async (req, res) => {
   try {
     const ip = getClientIp(req);
@@ -28,19 +29,19 @@ router.post('/login', async (req, res) => {
     }
 
     const { key } = req.body || {};
-    const session = await createSession(key);
+    const session = await createSession(key,req.body?.code);
     if (!session) {
       const failState = await recordLoginFailure(ip);
       const remaining = Math.max(0, 5 - failState.count);
       return res.status(401).json({
         error: remaining > 0
-          ? `Invalid key. ${remaining} attempt(s) left before 15-min lockout.`
+          ? `Invalid key or authenticator code. ${remaining} attempt(s) left before 15-min lockout.`
           : 'Too many failed login attempts. Locked for 15 minutes.',
       });
     }
     await clearLoginFailures(ip);
 
-    const PERSISTENT_MS = 3650 * 24 * 60 * 60 * 1000;
+    const PERSISTENT_MS = 30 * 24 * 60 * 60 * 1000;
     res.cookie('ft_admin_session', session.token, {
       httpOnly: true,
       sameSite: 'lax',
@@ -55,18 +56,19 @@ router.post('/login', async (req, res) => {
       expiresAt:    session.expiresAt,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(503).json({error:'Sign-in temporarily unavailable.'});
   }
 });
 
 router.post('/logout', async (req, res) => {
   const token = extractToken(req) || req.headers['x-admin-key'] || '';
-  await revokeSession(token);
+  try { await revokeSession(token); } catch { return res.status(503).json({error:'Could not revoke session. Retry logout.'}); }
   res.clearCookie('ft_admin_session');
   res.json({ ok: true });
 });
 
 router.use(adminAuth);
+router.use(require('./orderOperations'));
 
 // ============================================================
 // ME — returns role and expiry so frontend knows what to show
@@ -93,165 +95,83 @@ async function fetchAllAdminRows(buildQuery) {
 // ============================================================
 // DASHBOARD — admin only (supports optional ?eventId=...)
 // ============================================================
-router.get('/dashboard', requireAdmin, async (req, res) => {
+const finance = require('../services/finance');
+router.get(['/dashboard','/closing.pdf'],requireAdmin,async(req,res)=>{
   try {
-    const { eventId } = req.query;
+    const range = ['today','7d','all'].includes(req.query.range) ? req.query.range : 'all';
+    const d=await finance.report(req.query.eventId, range);
+    if(req.path==='/closing.pdf') return finance.closingPdf(res,d,req.query.eventId,req.query.format==='json');
+    res.json(d);
+  }catch(err){if(!res.headersSent)res.status(500).json({error:'Report unavailable'});else res.end()}
+});
 
-    const [eventsRes, allPurchases, allTickets, allPhysTickets] = await Promise.all([
-      supabase.from('events').select('id, name, is_active, date'),
-      fetchAllAdminRows(() => supabase.from('purchases').select('id, total_amount, status, event_id, created_at, added_by, quantity').order('id')),
-      fetchAllAdminRows(() => supabase.from('tickets').select('id, purchase_id, event_id, scanned, voided').order('id')),
-      fetchAllAdminRows(() => supabase.from('physical_tickets').select('id, status, scanned, event_id').order('id')),
-    ]);
-
-    const events         = eventsRes.data     || [];
-
-    const purchases   = eventId ? allPurchases.filter(p => p.event_id === eventId)   : allPurchases;
-    const tickets     = eventId ? allTickets.filter(t => t.event_id === eventId)     : allTickets;
-    const physTickets = eventId ? allPhysTickets.filter(t => t.event_id === eventId) : allPhysTickets;
-
-    const totalRevenue = purchases
-      .filter(p => p.status === 'completed')
-      .reduce((sum, p) => sum + Number(p.total_amount), 0);
-
-    // Partial order void adjustment: calculate net revenue after any voided e-tickets
-    const ticketsByPurchase = {};
-    tickets.forEach(t => {
-      if (!t.purchase_id) return;
-      if (!ticketsByPurchase[t.purchase_id]) ticketsByPurchase[t.purchase_id] = [];
-      ticketsByPurchase[t.purchase_id].push(t);
-    });
-    let voidedRevenue = 0;
-    purchases.filter(p => p.status === 'completed').forEach(p => {
-      const pTickets = ticketsByPurchase[p.id] || [];
-      const voidedCount = pTickets.filter(t => t.voided).length;
-      if (pTickets.length > 0 && voidedCount > 0) {
-        voidedRevenue += Math.round((Number(p.total_amount || 0) * voidedCount) / pTickets.length);
-      }
-    });
-    const netRevenue = Math.max(0, totalRevenue - voidedRevenue);
-
-    // ── E-Ticket stats (exclude PR / Complimentary passes from paid sales) ──
-    const prPurchaseIds = new Set(purchases.filter(p => p.added_by === 'pr_comp').map(p => p.id));
-    const prTicketsCount = purchases
-      .filter(p => p.added_by === 'pr_comp')
-      .reduce((sum, p) => sum + Number(p.quantity || 1), 0);
-
-    const paidTickets     = tickets.filter(t => !prPurchaseIds.has(t.purchase_id));
-    const totalETickets   = paidTickets.length;
-    const scannedETickets = paidTickets.filter(t => t.scanned).length;
-    const voidedETickets  = paidTickets.filter(t => t.voided).length;
-    const remainingETickets = Math.max(0, totalETickets - scannedETickets - voidedETickets);
-    const activeEvents    = events.filter(e => e.is_active).length;
-
-    // ── Physical ticket stats ───────────────────────────────
-    const totalPhysical     = physTickets.length;
-    const activePhysical    = physTickets.filter(t => t.status === 'active').length;
-    const scannedPhysical   = physTickets.filter(t => t.scanned).length;
-    const voidPhysical      = physTickets.filter(t => t.status === 'void').length;
-    const remainingPhysical = Math.max(0, activePhysical - scannedPhysical);
-
-    // ── Event Pass stats (Vendor, Management, Media, Crew) ──
-    const passRows = purchases.filter(p => p.status === 'event_pass');
-    const passesByType = {};
-    let totalPasses = 0;
-    passRows.forEach(p => {
-      const type = p.added_by || 'Event Pass';
-      const qty  = Number(p.quantity || 1);
-      passesByType[type] = (passesByType[type] || 0) + qty;
-      totalPasses += qty;
-    });
-
-    // ── On-Spot Billing stats ───────────────────────────────
-    const onspotPhysicalRows = purchases.filter(p => p.added_by === 'onspot_physical');
-    const onspotEticketRows  = purchases.filter(p => p.added_by === 'onspot_eticket');
-    const onSpot = {
-      physicalCount:       onspotPhysicalRows.length,
-      physicalTicketsSold: onspotPhysicalRows.reduce((s, p) => s + Number(p.quantity || 1), 0),
-      eticketCount:        onspotEticketRows.length,
-      revenue:             [...onspotPhysicalRows, ...onspotEticketRows].reduce((s, p) => s + Number(p.total_amount || 0), 0),
-    };
-
-    const revenueByEvent = {};
-    allPurchases
-      .filter(p => p.status === 'completed')
-      .forEach(p => {
-        revenueByEvent[p.event_id] = (revenueByEvent[p.event_id] || 0) + Number(p.total_amount);
-      });
-
-    const eventStats = events.map(e => ({
-      ...e,
-      revenue:      revenueByEvent[e.id] || 0,
-      tickets_sold: allTickets.filter(t => t.event_id === e.id).length,
-    }));
-
-    res.json({
-      totalRevenue,
-      netRevenue,
-      voidedRevenue,
-      // E-Ticket section
-      totalTickets:     totalETickets,
-      scannedTickets:   scannedETickets,
-      voidedTickets:    voidedETickets,
-      remainingTickets: remainingETickets,
-      prTickets:        prTicketsCount,
-      // Physical ticket section
-      physicalTickets: {
-        total:     totalPhysical,
-        active:    activePhysical,
-        scanned:   scannedPhysical,
-        voided:    voidPhysical,
-        inactive:  totalPhysical - activePhysical - voidPhysical,
-        remaining: remainingPhysical,
-      },
-      // Event Passes
-      eventPasses: {
-        total:  totalPasses,
-        byType: passesByType,
-      },
-      // On-Spot Billing
-      onSpot,
-      // Events
-      activeEvents,
-      totalEvents: events.length,
-      eventsList:  events,
-      eventStats,
-    });
+router.post('/alerts/retry', requireAdmin, async (_req, res) => {
+  try {
+    await require('../services/orderAlerts').retryAlerts();
+    res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// ============================================================
-// EVENTS — accessible to admin and scanner (for Scan & On-Spot Billing)
-// ============================================================
+router.get('/waitlist-ready', requireAdmin, async (_req, res) => {
+  try {
+    const [{ data: waitlist, error: wErr }, { data: cats, error: cErr }] = await Promise.all([
+      supabase.from('event_waitlist').select('id, event_id, category_id').eq('notified', false),
+      supabase.from('seat_categories').select('id, event_id, name, total_seats, sold_seats, events(id, name, is_active)'),
+    ]);
+    if (wErr) throw wErr;
+    if (cErr) throw cErr;
+    const catMap = new Map((cats || []).map(c => [c.id, c]));
+    const readyMap = new Map();
+    for (const w of waitlist || []) {
+      const cat = catMap.get(w.category_id);
+      if (!cat || !cat.events?.is_active) continue;
+      const avail = Number(cat.total_seats || 0) - Number(cat.sold_seats || 0);
+      if (avail <= 0) continue;
+      if (!readyMap.has(w.event_id)) {
+        readyMap.set(w.event_id, { eventId: w.event_id, eventName: cat.events.name, waiting: 0, seatsAvailable: 0, categories: new Set() });
+      }
+      const entry = readyMap.get(w.event_id);
+      entry.waiting++;
+      entry.categories.add(cat.name);
+      entry.seatsAvailable += avail;
+    }
+    res.json([...readyMap.values()].map(r => ({ ...r, categories: [...r.categories] })));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/collections',requireAdmin,async(req,res)=>{
+  try{
+    const {eventId,seller,amount,reference}=req.body||{};
+    if(typeof eventId!=='string'||!eventId||typeof seller!=='string'||!seller.trim()||
+      !Number.isSafeInteger(amount)||amount===0||Math.abs(amount)>100000000||
+      typeof reference!=='string'||!/^[-a-zA-Z0-9 /_.]{3,64}$/.test(reference.trim()))
+      return res.status(400).json({error:'Choose a distributor and enter whole PKR and a receipt reference.'});
+    const d=await finance.report(eventId);
+    if(!d.distributors.some(r=>r.seller===seller)) return res.status(409).json({error:'Refresh this distributor list.'});
+    const selected=d.distributors.find(r=>r.seller===seller);
+    if(amount<0 && -amount>selected.received) return res.status(409).json({error:'Reversal exceeds collections.'});
+    const {error}=await supabase.from('ft_collections').insert({event_id:eventId,seller,amount,reference:reference.trim().toUpperCase(),actor:req.adminAccount});
+    if(error?.code==='P0001') return res.status(409).json({error:'Check current distributor balance.'});
+    if(error?.code==='23505') return res.status(409).json({error:'Receipt already recorded for this event.'});
+    if(error) throw error;
+    res.status(201).json({ok:true});
+  }catch{res.status(500).json({error:'Could not save receipt'})}
+});
+
 router.get('/events', async (req, res) => {
   try {
-    const [eventsRes, purchasesRes] = await Promise.all([
-      supabase
-        .from('events')
-        .select('*, seat_categories(*)')
-        .order('date', { ascending: false }),
-      supabase
-        .from('purchases')
-        .select('event_id, total_amount, status')
-        .eq('status', 'completed'),
-    ]);
-
-    if (eventsRes.error) throw eventsRes.error;
-    if (purchasesRes.error) throw purchasesRes.error;
-
-    const revenueByEvent = {};
-    (purchasesRes.data || []).forEach(p => {
-      revenueByEvent[p.event_id] = (revenueByEvent[p.event_id] || 0) + Number(p.total_amount);
-    });
-
-    const events = (eventsRes.data || []).map(e => ({
-      ...e,
-      revenue: revenueByEvent[e.id] || 0,
-    }));
-
-    res.json(events);
+    if(req.role==='scanner'){
+      const {data,error}=await supabase.from('events').select('id,name,date,venue,is_active,seat_categories(id,name,price,sold_seats,total_seats)').order('date',{ascending:false});
+      if(error) throw error;
+      return res.json(data.filter(e=>!req.eventScope||req.eventScope===e.id).map(({id,name,date,venue,is_active})=>({id,name,date,venue,is_active,locked:!!req.eventScope})));
+    }
+    const {data,error}=await supabase.from('events').select('*, seat_categories(*)').order('date',{ascending:false});
+    if(error) throw error;
+    res.json(data);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -270,6 +190,11 @@ function normalizeDirectTransferFields(body = {}) {
   const maxOrder = Number.isFinite(rawMaxOrder) ? Math.min(50, Math.max(1, Math.round(rawMaxOrder))) : 10;
   return {
     whatsapp_enabled:               body.whatsapp_enabled !== false,
+    event_type:String(body.event_type||'').trim().slice(0,50)||null,
+    early_percent:Number(body.early_percent||0),
+    early_limit: Number(body.early_percent)?body.early_limit||null:null,
+    early_until: Number(body.early_percent)?body.early_until||null:null,
+    dynamic_qr: body.dynamic_qr === true,
     direct_transfer_enabled:        requested && configured,
     direct_transfer_method:         method || null,
     direct_transfer_account_title:  title || null,
@@ -335,6 +260,8 @@ router.post('/events', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'name, date and venue are required' });
     }
 
+    const invalidOffer=require('../services/pricing').validate(req.body)
+    if(invalidOffer)return res.status(400).json({error:invalidOffer})
     const dtFields = normalizeDirectTransferFields(req.body);
     if (req.body.direct_transfer_enabled && !dtFields.direct_transfer_enabled) {
       return res.status(400).json({ error: 'To enable Direct Transfer, provide receiving method, account title, and account number/IBAN.' });
@@ -352,6 +279,8 @@ router.post('/events', requireAdmin, async (req, res) => {
         is_active:   req.body.is_active ?? true,
         is_featured: is_featured || false,
         discounts: discounts || [],
+        group_min_qty: Math.max(0, Number(req.body.group_min_qty || 0)),
+        group_discount_percent: Math.min(100, Math.max(0, Number(req.body.group_discount_percent || 0))),
         ...dtFields,
       })
       .select()
@@ -367,6 +296,9 @@ router.post('/events', requireAdmin, async (req, res) => {
         service_fee: c.service_fee ?? 220,
         total_seats: c.total_seats,
         sort_order:  c.sort_order ?? idx,
+        is_hidden:   Boolean(c.is_hidden),
+        unlock_code: c.unlock_code ? String(c.unlock_code).trim() : null,
+        price_phases: Array.isArray(c.price_phases) ? c.price_phases.filter(p => p && Number(p.price) >= 0) : [],
       }));
 
       const { error: catError } = await supabase
@@ -412,6 +344,8 @@ router.put('/events/:id', requireAdmin, async (req, res) => {
   try {
     const { name, description, image_url, date, end_time, venue, is_active, is_featured, categories, discounts } = req.body;
 
+    const invalidOffer=require('../services/pricing').validate(req.body)
+    if(invalidOffer)return res.status(400).json({error:invalidOffer})
     const dtFields = normalizeDirectTransferFields(req.body);
     if (req.body.direct_transfer_enabled && !dtFields.direct_transfer_enabled) {
       return res.status(400).json({ error: 'To enable Direct Transfer, provide receiving method, account title, and account number/IBAN.' });
@@ -429,6 +363,8 @@ router.put('/events/:id', requireAdmin, async (req, res) => {
         is_active,
         is_featured: is_featured ?? false,
         discounts: discounts || [],
+        group_min_qty: Math.max(0, Number(req.body.group_min_qty || 0)),
+        group_discount_percent: Math.min(100, Math.max(0, Number(req.body.group_discount_percent || 0))),
         ...dtFields,
       })
       .eq('id', req.params.id);
@@ -452,12 +388,12 @@ router.put('/events/:id', requireAdmin, async (req, res) => {
           }
           await supabase
             .from('seat_categories')
-            .update({ name: cat.name, price: cat.price, service_fee: cat.service_fee ?? 220, total_seats: cat.total_seats, sort_order: sortOrder })
+            .update({ name: cat.name, price: cat.price, service_fee: cat.service_fee ?? 220, total_seats: cat.total_seats, sort_order: sortOrder, is_hidden: Boolean(cat.is_hidden), unlock_code: cat.unlock_code ? String(cat.unlock_code).trim() : null, price_phases: Array.isArray(cat.price_phases) ? cat.price_phases.filter(p => p && Number(p.price) >= 0) : [] })
             .eq('id', cat.id);
         } else {
           await supabase
             .from('seat_categories')
-            .insert({ event_id: req.params.id, name: cat.name, price: cat.price, service_fee: cat.service_fee ?? 220, total_seats: cat.total_seats, sort_order: sortOrder });
+            .insert({ event_id: req.params.id, name: cat.name, price: cat.price, service_fee: cat.service_fee ?? 220, total_seats: cat.total_seats, sort_order: sortOrder, is_hidden: Boolean(cat.is_hidden), unlock_code: cat.unlock_code ? String(cat.unlock_code).trim() : null, price_phases: Array.isArray(cat.price_phases) ? cat.price_phases.filter(p => p && Number(p.price) >= 0) : [] });
         }
       }
     }
@@ -565,6 +501,7 @@ router.post('/events/:id/duplicate', requireAdmin, async (req, res) => {
         venue:       src.venue,
         is_active:   false,
         is_featured: false,
+        event_type: src.event_type,
         discounts:   src.discounts || [],
       })
       .select()
@@ -600,17 +537,28 @@ router.post('/events/:id/duplicate', requireAdmin, async (req, res) => {
 // ============================================================
 // PURCHASES — admin only
 // ============================================================
+router.post('/purchases/:id/retry-alert',requireAdmin,async(req,res)=>{
+  const {data}=await supabase.from('purchases').select('id,transfer_ref,status,alert_status,alert_id,total_amount,quantity')
+    .eq('id',req.params.id).eq('alert_status','failed').in('status',['under_review','whatsapp_pending']).maybeSingle();
+  if(!data) return res.status(409).json({error:'No failed alert pending.'});
+  const ok=await require('../services/orderAlerts').notifyOrder(data);
+  if(!ok) return res.status(503).json({error:'Check the alert inbox and SMTP configuration.'});
+  res.json({ok});
+});
+
 router.get('/purchases', requireAdmin, async (req, res) => {
   try {
     await expireUnpaidHolds();
     const { eventId } = req.query;
 
+    const data=await fetchAllAdminRows(()=>{
     let query = supabase
       .from('purchases')
       .select(`
         *,
         events (name, date, venue),
-        tickets (id, seat_number, scanned, voided, seat_categories(name, price))
+        seat_categories (name, price, service_fee),
+        tickets (id, seat_number, scanned, scanned_at, voided, voided_at, ft_suspended, refund_status, refund_ref, seat_categories(name, price, service_fee))
       `)
       .neq('status', 'event_pass')
       .or('added_by.is.null,added_by.neq.onspot_physical')
@@ -618,35 +566,40 @@ router.get('/purchases', requireAdmin, async (req, res) => {
 
     if (eventId) query = query.eq('event_id', eventId);
 
-    const { data, error } = await query;
-    if (error) throw error;
-
-    const rows = data || [];
-    const txRefCounts = {};
-    rows.forEach(p => {
-      const norm = String(p.transaction_ref || '').trim().toLowerCase();
-      if (norm) txRefCounts[norm] = (txRefCounts[norm] || 0) + 1;
+    return query.order('id');
     });
-
+    const rows = (data||[]).filter(p=>!finance.legacy(p));
+    const matches = require('../services/paymentMatches')(rows);
+    const risks = require('../services/orderRisk')(rows);
     const nowMs = Date.now();
     const enriched = rows.map(p => {
-      const norm = String(p.transaction_ref || '').trim().toLowerCase();
-      const duplicate_tx_ref_warning = Boolean(norm && txRefCounts[norm] > 1);
       const is_overdue =
         (p.status === 'under_review' && p.proof_submitted_at && (nowMs - new Date(p.proof_submitted_at).getTime()) > 60 * 60 * 1000) ||
         (p.status === 'awaiting_transfer' && p.hold_expires_at && new Date(p.hold_expires_at).getTime() < nowMs);
       const tList = p.tickets || [];
+      const totalCount = tList.length > 0 ? tList.length : Number(p.quantity || 1);
       const voidedTicketCount = tList.filter(t => t.voided).length;
-      const activeTicketCount = tList.length > 0 ? (tList.length - voidedTicketCount) : Number(p.quantity || 1);
-      const netAmount = tList.length > 0 && voidedTicketCount > 0
-        ? Math.round((Number(p.total_amount || 0) * activeTicketCount) / tList.length)
-        : Number(p.total_amount || 0);
+      const activeTicketCount = Math.max(0, totalCount - voidedTicketCount);
+      const grossAmt = Number(p.total_amount || 0);
+      const isFreeOrPr = grossAmt === 0 || p.added_by === 'pr_comp';
+      const feePerUnit = isFreeOrPr ? 0 : Number(p.seat_categories?.service_fee ?? tList[0]?.seat_categories?.service_fee ?? 220);
+      const grossServiceFee = isFreeOrPr ? 0 : Math.min(grossAmt, feePerUnit * totalCount);
+      const grossTicketSales = Math.max(0, grossAmt - grossServiceFee);
+      const netTicketSales = totalCount ? Math.round((grossTicketSales * activeTicketCount) / totalCount) : 0;
+      const netServiceFee = totalCount ? Math.round((grossServiceFee * activeTicketCount) / totalCount) : 0;
+      const netAmount = netTicketSales + netServiceFee;
+      const {access_token,alert_id,proof_digest,pos_session_id,...safePurchase}=p;
       return {
-        ...p,
-        duplicate_tx_ref_warning,
+        ...safePurchase,
+        ...matches(p),
+        risk_signals:risks(p),
         is_overdue,
         activeTicketCount,
         voidedTicketCount,
+        grossTicketSales,
+        grossServiceFee,
+        netTicketSales,
+        netServiceFee,
         netAmount,
       };
     });
@@ -691,30 +644,29 @@ router.post('/purchases/manual', requireAdmin, async (req, res) => {
     }
 
     const qty = Number(quantity);
-    const reservation = await reserveSeatsAtomic(categoryId, qty);
-    if (!reservation.ok) {
-      return res.status(400).json({ error: reservation.error });
-    }
-
-    // Create a completed purchase record (no payment — comp ticket)
+    if (!Number.isSafeInteger(qty) || qty<1 || qty>1000 || category.event_id!==eventId)
+      return res.status(400).json({error:'Check quantity and category for this event.'});
+    const manualAmount=isPrTicket ? 0 : Number(category.price)*qty;
     const { data: purchase, error: purchaseError } = await supabase
       .from('purchases')
       .insert({
         buyer_name:   buyerName,
-        buyer_email:  effectiveEmail,
+        buyer_email:  effectiveEmail.toLowerCase(),
         buyer_phone:  buyerPhone || '',
         event_id:     eventId,
         category_id:  categoryId,
         quantity:     qty,
-        total_amount: 0,
+        managed_checkout:true,
+        total_amount: manualAmount,
         status:       'completed',
-        added_by:     isPrTicket ? 'pr_comp' : req.adminAccount,
+        added_by:     isPrTicket ? 'pr_comp' : 'manual',
+        reviewed_by:req.adminAccount,reviewed_at:new Date().toISOString(),
       })
       .select()
       .single();
 
     if (purchaseError) {
-      await releaseSeatsAtomic(categoryId, qty);
+      if (purchaseError.code==='P0001') return res.status(400).json({error:purchaseError.message});
       throw purchaseError;
     }
 
@@ -727,7 +679,7 @@ router.post('/purchases/manual', requireAdmin, async (req, res) => {
       buyerName,
       buyerEmail:  effectiveEmail,
       buyerPhone:  buyerPhone || '',
-      totalAmount: 0,
+      totalAmount: manualAmount,
       sendEmail:   shouldEmail,
       isPr:        isPrTicket,
     });
@@ -782,7 +734,7 @@ router.get('/purchases/:id/separate-pdfs', requireAdmin, async (req, res) => {
 
 // PATCH /admin/purchases/:id/verify-whatsapp
 // Confirms a WhatsApp-based manual payment, mints tickets, sends emails.
-router.patch('/purchases/:id/verify-whatsapp', requireAdmin, async (req, res) => {
+router.patch('/purchases/:id/verify-whatsapp', requireAdmin, receiveProof, async (req, res) => {
   try {
     const { data: purchase, error: purchaseError } = await supabase
       .from('purchases')
@@ -798,15 +750,22 @@ router.patch('/purchases/:id/verify-whatsapp', requireAdmin, async (req, res) =>
       return res.status(400).json({ error: 'Purchase is not pending WhatsApp verification' });
     }
 
-    const reservation = await reserveSeatsAtomic(purchase.category_id, purchase.quantity || 1);
-    if (!reservation.ok) {
-      return res.status(400).json({ error: `${reservation.error} — cannot verify this order` });
-    }
-
+    if(req.body.bankChecked!=='true') return res.status(400).json({error:'Confirm the transfer in your account first.'});
+    const image=await cleanProof(req.file.buffer);
+    if(!image) return res.status(400).json({error:'Invalid JPG or PNG screenshot.'});
+    const path='proofs/'+purchase.id+'-'+require('crypto').randomUUID()+'.jpg';
+    const bucket=supabase.storage.from('payment-proofs');
+    const uploaded=await bucket.upload(path,image,{contentType:'image/jpeg',upsert:false});
+    if(uploaded.error) return res.status(503).json({error:'Proof storage unavailable. Retry later.'});
     const { data: lockedRows, error: updateError } = await supabase
       .from('purchases')
       .update({
         status:      'completed',
+        transaction_ref:req.paymentRef,
+        proof_digest:require('crypto').createHash('sha256').update(image).digest('hex'),
+        proof_storage_path:path,
+        proof_mime_type:'image/jpeg',
+        proof_submitted_at:new Date().toISOString(),
         reviewed_by: req.adminAccount,
         reviewed_at: new Date().toISOString(),
       })
@@ -814,12 +773,13 @@ router.patch('/purchases/:id/verify-whatsapp', requireAdmin, async (req, res) =>
       .eq('status', 'whatsapp_pending')
       .select();
 
+    if (updateError?.code==='23505' || updateError?.code==='P0001' || (!updateError && !lockedRows?.length)) await bucket.remove([path]);
     if (updateError) {
-      await releaseSeatsAtomic(purchase.category_id, purchase.quantity || 1);
+      if (updateError.code==='23505') return res.status(409).json({error:'Receipt image or reference already approved.'});
+      if (updateError.code==='P0001') return res.status(400).json({error:updateError.message});
       throw updateError;
     }
     if (!lockedRows || lockedRows.length === 0) {
-      await releaseSeatsAtomic(purchase.category_id, purchase.quantity || 1);
       return res.status(409).json({ error: 'Order was already verified by another request' });
     }
 
@@ -921,6 +881,7 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
         .from('purchases')
         .update({
           status:        'correction_requested',
+          hold_expires_at: new Date(Date.now()+2*3600000).toISOString(),
           review_reason: trimmedReason,
           reviewed_by:   req.adminAccount,
           reviewed_at:   now,
@@ -938,7 +899,7 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
         const clientBase = (process.env.CLIENT_URL || 'http://localhost:5173').replace(/\/$/, '');
         const evSlug = String(ev?.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || purchase.event_id;
         const returnUrl = purchase.access_token
-          ? `${clientBase}/events/${evSlug}?order=${purchase.id}&token=${purchase.access_token}`
+          ? `${clientBase}/events/${evSlug}#order=${purchase.id}&token=${purchase.access_token}`
           : '';
         await sendCorrectionRequestEmail({
           buyerEmail:    purchase.buyer_email,
@@ -948,7 +909,7 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
           reason:        trimmedReason,
           returnUrl,
           totalAmount:   purchase.total_amount,
-          holdExpiresAt: purchase.hold_expires_at || null,
+          holdExpiresAt: updated.hold_expires_at,
         });
       } catch (mailErr) {
         console.warn('Correction email warning:', mailErr.message);
@@ -958,7 +919,6 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
     }
 
     if (action === 'reject') {
-      const holdsSeats = ['awaiting_transfer', 'under_review', 'correction_requested'].includes(purchase.status);
       const { data: updated, error: updErr } = await supabase
         .from('purchases')
         .update({
@@ -975,13 +935,6 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
       if (!updated || updated.length === 0) {
         return res.status(409).json({ error: 'Order status changed concurrently' });
       }
-      if (holdsSeats && purchase.category_id) {
-        await releaseSeatsAtomic(purchase.category_id, purchase.quantity || 1);
-      }
-      if (purchase.promo_code) {
-        await releasePromoCode(purchase.event_id, purchase.promo_code);
-      }
-
       try {
         const { data: ev } = await supabase.from('events').select('name').eq('id', purchase.event_id).maybeSingle();
         await sendTransferRejectionEmail({
@@ -1008,6 +961,12 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Cannot approve without a payment screenshot' });
     }
 
+    if(purchase.status!=='under_review' || !purchase.proof_submitted_at || req.body.bankChecked!==true)
+      return res.status(409).json({error:'Review the submitted proof and confirm the bank receipt.'});
+    const stored=await supabase.storage.from('payment-proofs').download(purchase.proof_storage_path);
+    if(stored.error || !stored.data || !await cleanProof(Buffer.from(await stored.data.arrayBuffer())))
+      return res.status(409).json({error:'Payment screenshot unavailable. Request a correction before approving.'});
+
     // Check duplicate completed transaction_ref
     const { data: completedAll } = await supabase
       .from('purchases')
@@ -1023,15 +982,7 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
       return res.status(409).json({ error: `Duplicate transaction reference "${txRef}" was already approved on order ${dup.id.slice(-8)}` });
     }
 
-    // If hold was expired, re-reserve seats atomically first
-    let reReserved = false;
-    if (purchase.status === 'expired') {
-      const resv = await reserveSeatsAtomic(purchase.category_id, purchase.quantity || 1);
-      if (!resv.ok) {
-        return res.status(409).json({ error: `Cannot approve late transfer: ${resv.error}` });
-      }
-      reReserved = true;
-    }
+    if (purchase.status!=='under_review') return res.status(409).json({error:'A new proof submission is required before approval.'});
 
     // Atomic status transition: only one concurrent approval can win
     const { data: locked, error: lockErr } = await supabase
@@ -1044,18 +995,17 @@ router.post('/purchases/:id/review', requireAdmin, async (req, res) => {
       })
       .eq('id', purchase.id)
       .eq('status', purchase.status)
+      .eq('proof_storage_path', purchase.proof_storage_path)
       .select();
 
     if (lockErr) {
-      if (reReserved) await releaseSeatsAtomic(purchase.category_id, purchase.quantity || 1);
       if (String(lockErr.message || '').toLowerCase().includes('unique') || String(lockErr.message || '').toLowerCase().includes('duplicate')) {
-        return res.status(409).json({ error: `Duplicate transaction reference "${txRef}" is already used on a completed order` });
+        return res.status(409).json({ error: `Receipt image or reference already approved` });
       }
       throw lockErr;
     }
 
     if (!locked || locked.length === 0) {
-      if (reReserved) await releaseSeatsAtomic(purchase.category_id, purchase.quantity || 1);
       return res.status(409).json({ error: 'Order was already processed concurrently' });
     }
 
@@ -1118,26 +1068,10 @@ router.delete('/purchases/:id', requireAdmin, async (req, res) => {
       });
     }
 
-    // Delete tickets first (cascade safety), then purchase
-    const { error: ticketDeleteErr } = await supabase
-      .from('tickets')
-      .delete()
-      .eq('purchase_id', purchase.id);
-
-    if (ticketDeleteErr) throw ticketDeleteErr;
-
-    const { error: deleteErr } = await supabase
-      .from('purchases')
-      .delete()
-      .eq('id', purchase.id);
-
+    if (purchase.status==='completed') return res.status(409).json({error:'Keep the sale record. Void individual tickets instead.'});
+    const {data:deleted,error:deleteErr} = await supabase.rpc('ft_delete_order',{p_id:purchase.id,p_status:purchase.status,p_pos:false,p_actor:req.adminAccount});
     if (deleteErr) throw deleteErr;
-
-    if (['awaiting_transfer', 'under_review', 'correction_requested', 'completed'].includes(purchase.status) && purchase.category_id && purchase.added_by !== 'onspot_physical') {
-      await releaseSeatsAtomic(purchase.category_id, purchase.quantity || 1);
-    }
-
-    console.log(`🗑️ Purchase ${purchase.id} (${purchase.buyer_name}, ${purchase.status}, PKR ${purchase.total_amount}) deleted by ${req.adminAccount}`);
+    if (!deleted) return res.status(409).json({error:'Order changed. Refresh and retry.'});
     res.json({ success: true, id: purchase.id });
   } catch (err) {
     console.error('Delete purchase error:', err);
@@ -1161,7 +1095,7 @@ router.post('/purchases/:id/resend-email', requireAdmin, async (req, res) => {
       return res.status(404).json({ error: 'Purchase not found' });
     }
 
-    if (purchase.status !== 'completed') {
+    if (purchase.status !== 'completed' || purchase.added_by==='onspot_physical') {
       return res.status(400).json({ error: 'Can only resend emails for completed purchases' });
     }
 
@@ -1191,6 +1125,59 @@ router.post('/purchases/:id/resend-email', requireAdmin, async (req, res) => {
     res.json({ success: true, message: `Tickets resent to ${purchase.buyer_email}` });
   } catch (err) {
     console.error('Resend email error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PATCH /admin/purchases/:id/email — fix buyer email typo & resend e-ticket PDF
+router.patch('/purchases/:id/email', requireAdmin, async (req, res) => {
+  try {
+    const nextEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (!/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(nextEmail) || nextEmail.length > 254) {
+      return res.status(400).json({ error: 'Enter a valid email address.' });
+    }
+    const { data: purchase, error: pErr } = await supabase
+      .from('purchases')
+      .select('*')
+      .eq('id', req.params.id)
+      .single();
+    if (pErr || !purchase) return res.status(404).json({ error: 'Purchase not found' });
+
+    const { error: updErr } = await supabase
+      .from('purchases')
+      .update({ buyer_email: nextEmail })
+      .eq('id', purchase.id);
+    if (updErr) throw updErr;
+
+    await supabase
+      .from('tickets')
+      .update({ buyer_email: nextEmail })
+      .eq('purchase_id', purchase.id);
+
+    supabase.from('ft_activity').insert({
+      actor: req.adminAccount || req.role || 'admin',
+      action: 'purchase_email_updated',
+      target_type: 'purchase',
+      target_id: purchase.id,
+      details: { previous: purchase.buyer_email, updated: nextEmail },
+    }).then(() => {}).catch(() => {});
+
+    if (purchase.status === 'completed' && purchase.added_by !== 'onspot_physical') {
+      await generateTicketsAndSendEmails({
+        purchaseId:  purchase.id,
+        eventId:     purchase.event_id,
+        categoryId:  purchase.category_id,
+        quantity:    purchase.quantity,
+        buyerName:   purchase.buyer_name,
+        buyerEmail:  nextEmail,
+        buyerPhone:  purchase.buyer_phone || '',
+        totalAmount: purchase.total_amount,
+        ticketNames: purchase.ticket_names || [],
+        isPr:        purchase.added_by === 'pr_comp',
+      });
+    }
+    res.json({ ok: true, email: nextEmail });
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
@@ -1227,6 +1214,395 @@ router.patch('/tickets/:ticketId/attendee', requireAdmin, async (req, res) => {
   }
 });
 
+// PATCH /admin/tickets/:ticketId/refund — track refund status on voided tickets
+router.patch('/tickets/:ticketId/refund', requireAdmin, async (req, res) => {
+  try {
+    const status = String(req.body?.refundStatus || '').trim();
+    if (!['none', 'pending', 'refunded'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid refund status' });
+    }
+    const refundRef = String(req.body?.refundRef || '').trim().slice(0, 80) || null;
+    const { data, error } = await supabase
+      .from('tickets')
+      .update({ refund_status: status, refund_ref: refundRef })
+      .eq('id', req.params.ticketId)
+      .eq('ft_suspended',false)
+      .select('id, refund_status, refund_ref')
+      .single();
+    if (error) throw error;
+    supabase.from('ft_activity').insert({
+      actor: req.adminAccount || req.role || 'admin',
+      action: 'ticket_refund_updated',
+      target_type: 'ticket',
+      target_id: req.params.ticketId,
+      details: { refundStatus: status, refundRef },
+    }).then(() => {}).catch(() => {});
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /admin/events/:id/send-recap — email thank-you + upcoming teaser to completed attendees
+router.post('/events/:id/send-recap', requireAdmin, async (req, res) => {
+  try {
+    const [{ data: ev, error: evErr }, { data: buyers, error: bErr }, { data: upcoming }] = await Promise.all([
+      supabase.from('events').select('id, name, date, venue').eq('id', req.params.id).single(),
+      supabase.from('purchases').select('buyer_email, buyer_name').eq('event_id', req.params.id).eq('status', 'completed').neq('added_by', 'onspot_physical'),
+      supabase.from('events').select('id, name, date, venue').eq('is_active', true).neq('id', req.params.id).gte('date', new Date().toISOString()).order('date', { ascending: true }).limit(3),
+    ]);
+    if (evErr || !ev) return res.status(404).json({ error: 'Event not found' });
+    if (bErr) throw bErr;
+    const seen = new Set();
+    let sent = 0;
+    for (const b of buyers || []) {
+      const email = String(b.buyer_email || '').trim().toLowerCase();
+      if (!email || seen.has(email)) continue;
+      seen.add(email);
+      try {
+        await sendPostEventRecapEmail({ buyerEmail: email, buyerName: b.buyer_name, eventName: ev.name, upcomingEvents: upcoming || [] });
+        sent++;
+      } catch {}
+    }
+    res.json({ ok: true, sent, totalUnique: seen.size });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /admin/events/:id/promote — promote this event to unique previous buyers of other events
+router.post('/events/:id/promote', requireAdmin, async (req, res) => {
+  try {
+    const { data: ev, error: evErr } = await supabase
+      .from('events')
+      .select('id, name, date, venue, seat_categories(price, is_hidden)')
+      .eq('id', req.params.id)
+      .single();
+    if (evErr || !ev) return res.status(404).json({ error: 'Event not found' });
+
+    const [{ data: pastBuyers }, { data: existingBuyers }] = await Promise.all([
+      supabase.from('purchases').select('buyer_email, buyer_name, event_id').eq('status', 'completed').neq('event_id', ev.id).neq('added_by', 'onspot_physical').order('created_at', { ascending: false }).limit(1000),
+      supabase.from('purchases').select('buyer_email').eq('event_id', ev.id).in('status', ['completed', 'under_review', 'awaiting_transfer']),
+    ]);
+
+    const skip = new Set((existingBuyers || []).map(b => String(b.buyer_email || '').trim().toLowerCase()));
+    const visiblePrices = (ev.seat_categories || []).filter(c => !c.is_hidden).map(c => Number(c.price)).filter(Number.isFinite);
+    const startingPrice = visiblePrices.length ? Math.min(...visiblePrices) : null;
+    const clientBase = (process.env.CLIENT_URL || 'https://www.faisalabadtimes.co').replace(/\/$/, '');
+    const eventSlug = String(ev.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || ev.id;
+    const eventUrl = `${clientBase}/events/${eventSlug}`;
+
+    const seen = new Set();
+    let sent = 0;
+    for (const b of pastBuyers || []) {
+      const email = String(b.buyer_email || '').trim().toLowerCase();
+      if (!email || skip.has(email) || seen.has(email)) continue;
+      seen.add(email);
+      try {
+        await sendEventPromoEmail({ buyerEmail: email, buyerName: b.buyer_name, eventName: ev.name, eventDate: ev.date, eventVenue: ev.venue, startingPrice, eventUrl });
+        sent++;
+      } catch {}
+    }
+    res.json({ ok: true, sent, totalUnique: seen.size });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /admin/purchases/remind-incomplete — send recovery emails to buyers who haven't uploaded proof
+router.post('/purchases/remind-incomplete', requireAdmin, async (req, res) => {
+  try {
+    const { recoverIncompleteOrders } = require('../services/reminderScheduler');
+    const result = await recoverIncompleteOrders(Date.now(), req.body?.eventId || null, {
+      manual: true,
+      includeReminded: req.body?.includeReminded !== false,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Helper: build deduplicated campaign recipients for an event
+async function buildCampaignAudience({ eventId, audience = 'past_buyers', sourceEventId = '', includeReminded = true }) {
+  const { data: ev, error: evErr } = await supabase
+    .from('events')
+    .select('id, name, date, venue, seat_categories(price, is_hidden)')
+    .eq('id', eventId)
+    .single();
+  if (evErr || !ev) throw new Error('Target event not found');
+
+  const { data: existingTarget } = await supabase
+    .from('purchases')
+    .select('buyer_email, status')
+    .eq('event_id', eventId)
+    .in('status', ['completed', 'under_review']);
+  const alreadyBooked = new Set((existingTarget || []).map(b => String(b.buyer_email || '').trim().toLowerCase()).filter(Boolean));
+
+  const pastMap = new Map();
+  const incompleteMap = new Map();
+
+  if (audience === 'past_buyers' || audience === 'both') {
+    let pastQ = supabase
+      .from('purchases')
+      .select('buyer_email, buyer_name, event_id, created_at')
+      .eq('status', 'completed')
+      .neq('event_id', eventId)
+      .neq('added_by', 'onspot_physical')
+      .order('created_at', { ascending: false })
+      .limit(2000);
+    if (sourceEventId) pastQ = pastQ.eq('event_id', sourceEventId);
+    const { data: pastRows, error: pErr } = await pastQ;
+    if (pErr) throw pErr;
+    for (const r of pastRows || []) {
+      const email = String(r.buyer_email || '').trim().toLowerCase();
+      if (!email || alreadyBooked.has(email) || pastMap.has(email)) continue;
+      pastMap.set(email, { email, name: r.buyer_name || 'Guest', kind: 'past_buyer' });
+    }
+  }
+
+  if (audience === 'incomplete' || audience === 'both') {
+    let incQ = supabase
+      .from('purchases')
+      .select('id, event_id, buyer_email, buyer_name, transfer_ref, access_token, total_amount, status, recovery_reminded_at, events(name, venue)')
+      .in('status', ['awaiting_transfer', 'expired', 'whatsapp_pending', 'correction_requested'])
+      .eq('event_id', eventId)
+      .order('created_at', { ascending: false })
+      .limit(1000);
+    if (!includeReminded) incQ = incQ.is('recovery_reminded_at', null);
+    const { data: incRows, error: iErr } = await incQ;
+    if (iErr) throw iErr;
+    for (const r of incRows || []) {
+      const email = String(r.buyer_email || '').trim().toLowerCase();
+      if (!email || alreadyBooked.has(email) || incompleteMap.has(email)) continue;
+      incompleteMap.set(email, {
+        email,
+        name: r.buyer_name || 'Guest',
+        kind: 'incomplete',
+        purchase: r,
+      });
+    }
+  }
+
+  // Merge without sending duplicate emails to the same address (incomplete takes priority for resume link)
+  const merged = new Map();
+  for (const [email, item] of pastMap) merged.set(email, item);
+  for (const [email, item] of incompleteMap) merged.set(email, item);
+
+  return { ev, pastCount: pastMap.size, incompleteCount: incompleteMap.size, recipients: [...merged.values()] };
+}
+
+// GET /admin/campaigns/preview — preview recipient counts for Promotional & Recovery Mails
+router.get('/campaigns/preview', requireAdmin, async (req, res) => {
+  try {
+    const eventId = String(req.query.eventId || '').trim();
+    if (!eventId) return res.status(400).json({ error: 'Select a target event' });
+    const audience = ['past_buyers', 'incomplete', 'both'].includes(req.query.audience) ? req.query.audience : 'past_buyers';
+    const sourceEventId = String(req.query.sourceEventId || '').trim();
+    const includeReminded = req.query.includeReminded !== 'false';
+    const { pastCount, incompleteCount, recipients } = await buildCampaignAudience({ eventId, audience, sourceEventId, includeReminded });
+    res.json({
+      pastCount,
+      incompleteCount,
+      totalUnique: recipients.length,
+      sample: recipients.slice(0, 12).map(r => ({ email: r.email, name: r.name, kind: r.kind })),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /admin/campaigns/send — send promotional or incomplete-order recovery campaign
+router.post('/campaigns/send', requireAdmin, async (req, res) => {
+  try {
+    const { eventId, audience = 'past_buyers', sourceEventId = '', includeReminded = true, customSubject = '', customMessage = '', promoCode = '' } = req.body || {};
+    if (!eventId) return res.status(400).json({ error: 'Select a target event' });
+    const { ev, recipients } = await buildCampaignAudience({ eventId, audience, sourceEventId, includeReminded });
+    if (!recipients.length) return res.json({ ok: true, sent: 0, failed: 0, totalUnique: 0 });
+
+    const clientBase = (process.env.CLIENT_URL || 'https://www.faisalabadtimes.co').replace(/\/$/, '');
+    const slug = String(ev.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || ev.id;
+    const cleanPromo = String(promoCode || '').trim().toUpperCase();
+    const eventUrl = `${clientBase}/events/${slug}${cleanPromo ? `?promo=${encodeURIComponent(cleanPromo)}` : ''}`;
+    const visiblePrices = (ev.seat_categories || []).filter(c => !c.is_hidden).map(c => Number(c.price)).filter(Number.isFinite);
+    const startingPrice = visiblePrices.length ? Math.min(...visiblePrices) : null;
+
+    let sent = 0, failed = 0;
+    for (const r of recipients) {
+      try {
+        if (r.kind === 'incomplete' && r.purchase) {
+          const p = r.purchase;
+          const resumeUrl = p.access_token
+            ? `${clientBase}/events/${slug}${cleanPromo ? `?promo=${encodeURIComponent(cleanPromo)}` : ''}#order=${p.id}&token=${p.access_token}`
+            : eventUrl;
+          await sendIncompleteOrderEmail({
+            buyerEmail: r.email,
+            buyerName: r.name,
+            eventName: ev.name,
+            eventVenue: ev.venue || '',
+            orderRef: p.transfer_ref || p.id.slice(-8).toUpperCase(),
+            totalAmount: p.total_amount,
+            resumeUrl,
+            customSubject,
+            customMessage,
+            promoCode: cleanPromo,
+          });
+          await supabase.from('purchases').update({ recovery_reminded_at: new Date().toISOString() }).eq('id', p.id);
+        } else {
+          await sendEventPromoEmail({
+            buyerEmail: r.email,
+            buyerName: r.name,
+            eventName: ev.name,
+            eventDate: ev.date,
+            eventVenue: ev.venue,
+            startingPrice,
+            eventUrl,
+            customSubject,
+            customMessage,
+            promoCode: cleanPromo,
+          });
+        }
+        sent++;
+      } catch {
+        failed++;
+      }
+    }
+
+    supabase.from('ft_activity').insert({
+      actor: req.adminAccount || req.role || 'admin',
+      action: 'campaign_sent',
+      target_type: 'event',
+      target_id: eventId,
+      details: { audience, sent, failed, totalUnique: recipients.length, promoCode: cleanPromo || null },
+    }).then(() => {}).catch(() => {});
+
+    res.json({ ok: true, sent, failed, totalUnique: recipients.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /admin/maintenance/cleanup — prune old analytics/scan/expired rows & reclaim free-tier DB space
+router.post('/maintenance/cleanup', requireAdmin, async (_req, res) => {
+  try {
+    const { maintenance } = require('../services/reminderScheduler');
+    const expired = await maintenance();
+    res.json({ ok: true, expired });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /admin/storage-health — lightweight free-tier row counts
+router.get('/storage-health', requireAdmin, async (_req, res) => {
+  try {
+    const cutoff30 = new Date(Date.now() - 30 * 86400000).toISOString();
+    const [p, t, f, a, oldProofs] = await Promise.all([
+      supabase.from('purchases').select('id', { count: 'exact', head: true }),
+      supabase.from('tickets').select('id', { count: 'exact', head: true }),
+      supabase.from('ft_event_funnel').select('event_id', { count: 'exact', head: true }),
+      supabase.from('ft_activity').select('id', { count: 'exact', head: true }),
+      supabase.from('purchases').select('id', { count: 'exact', head: true }).in('status', ['completed', 'rejected']).not('proof_storage_path', 'is', null).lt('proof_submitted_at', cutoff30),
+    ]);
+    res.json({
+      purchases: p.count || 0,
+      tickets: t.count || 0,
+      funnelRows: f.count || 0,
+      activityRows: a.count || 0,
+      purgeableProofs: oldProofs.count || 0,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /admin/maintenance/purge-proofs — purge old payment proof screenshots (>30 days) from Storage
+router.post('/maintenance/purge-proofs', requireAdmin, async (_req, res) => {
+  try {
+    const cutoff = new Date(Date.now() - 30 * 86400000).toISOString();
+    const { data, error } = await supabase
+      .from('purchases')
+      .select('id, proof_storage_path, events(date, end_time)')
+      .in('status', ['completed', 'rejected'])
+      .not('proof_storage_path', 'is', null)
+      .lt('proof_submitted_at', cutoff)
+      .limit(200);
+    if (error) throw error;
+    const bucket = supabase.storage.from('payment-proofs');
+    const now = Date.now();
+    let purged = 0;
+    for (const row of data || []) {
+      const evEnd = Date.parse(row.events?.end_time || row.events?.date);
+      // Keep every payment screenshot available through the event day; only delete after event day passes.
+      if (!row.proof_storage_path?.startsWith('proofs/') || !Number.isFinite(evEnd) || (evEnd + 86400000 > now)) continue;
+      await bucket.remove([row.proof_storage_path]).catch(() => {});
+      await supabase.from('purchases').update({ proof_storage_path: null, proof_removed_at: new Date(now).toISOString() }).eq('id', row.id);
+      purged++;
+    }
+    res.json({ ok: true, purged });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /admin/blocklist — list blocked buyers
+router.get('/blocklist', requireAdmin, async (_req, res) => {
+  try {
+    const { data, error } = await supabase.from('ft_blocklist').select('*').order('created_at', { ascending: false }).limit(200);
+    if (error) throw error;
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// DELETE /admin/blocklist/:id — unblock buyer
+router.delete('/blocklist/:id', requireAdmin, async (req, res) => {
+  try {
+    const { error } = await supabase.from('ft_blocklist').delete().eq('id', req.params.id);
+    if (error) throw error;
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /admin/events/:id/snapshot — 1-click full event JSON backup before archiving/pruning
+router.get('/events/:id/snapshot', requireAdmin, async (req, res) => {
+  try {
+    const [{ data: event, error: evErr }, { data: purchases }, { data: tickets }, { data: collections }] = await Promise.all([
+      supabase.from('events').select('*, seat_categories(*)').eq('id', req.params.id).single(),
+      supabase.from('purchases').select('id, buyer_name, buyer_email, buyer_phone, quantity, total_amount, status, transfer_ref, transaction_ref, added_by, utm_source, created_at').eq('event_id', req.params.id),
+      supabase.from('tickets').select('id, purchase_id, seat_number, buyer_name, scanned, scanned_at, voided, refund_status, refund_ref').eq('event_id', req.params.id),
+      supabase.from('ft_collections').select('*').eq('event_id', req.params.id),
+    ]);
+    if (evErr || !event) return res.status(404).json({ error: 'Event not found' });
+    res.setHeader('Content-Disposition', `attachment; filename="FT-snapshot-${event.slug || event.id}.json"`);
+    res.json({ exportedAt: new Date().toISOString(), event, purchases: purchases || [], tickets: tickets || [], collections: collections || [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /admin/blocklist — block repeat fake proof submitter by email or phone
+router.post('/blocklist', requireAdmin, async (req, res) => {
+  try {
+    const raw = String(req.body?.identifier || '').trim().toLowerCase();
+    const clean = raw.includes('@') ? raw : raw.replace(/\D/g, '').slice(-10);
+    if (!clean || clean.length < 5) return res.status(400).json({ error: 'Valid email or phone required' });
+    const reason = String(req.body?.reason || 'Repeated invalid payment proof').trim().slice(0, 200);
+    const { error } = await supabase.from('ft_blocklist').upsert({
+      identifier: clean,
+      reason,
+      blocked_by: req.adminAccount || req.role || 'admin',
+    }, { onConflict: 'identifier' });
+    if (error) throw error;
+    res.status(201).json({ ok: true, identifier: clean });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ============================================================
 // PROMO CODES & WAITLIST — admin only
 // ============================================================
@@ -1251,6 +1627,7 @@ router.post('/events/:id/promos', requireAdmin, async (req, res) => {
     const discountType = req.body?.discountType === 'flat' ? 'flat' : 'percent';
     const discountValue = Number(req.body?.discountValue);
     const maxUses = req.body?.maxUses ? Number(req.body.maxUses) : null;
+    const minQuantity = req.body?.minQuantity ? Math.max(1, Number(req.body.minQuantity)) : 1;
     const expiresAt = req.body?.expiresAt ? new Date(req.body.expiresAt).toISOString() : null;
 
     if (!code || !Number.isFinite(discountValue) || discountValue <= 0) {
@@ -1268,6 +1645,7 @@ router.post('/events/:id/promos', requireAdmin, async (req, res) => {
         discount_type:  discountType,
         discount_value: discountValue,
         max_uses:       maxUses,
+        min_quantity:   minQuantity,
         used_count:     0,
         expires_at:     expiresAt,
         is_active:      true,
@@ -1366,7 +1744,7 @@ router.post('/events/:id/waitlist/notify', requireAdmin, async (req, res) => {
         await supabase.from('event_waitlist').update({ notified: true }).eq('id', w.id);
         sentCount++;
       } catch (mailErr) {
-        console.warn(`Waitlist notify failed for ${w.email}:`, mailErr.message);
+        console.warn(`Waitlist notify failed for entry ${w.id}:`, mailErr.message);
       }
     }
 
@@ -1385,6 +1763,7 @@ router.post('/events/:id/waitlist/notify', requireAdmin, async (req, res) => {
 router.patch('/tickets/:id/void', requireAdmin, async (req, res) => {
   try {
     const releaseSeat = Boolean(req.body?.releaseSeat);
+    const allowScanned = Boolean(req.body?.allowScanned || req.body?.isTrial);
     const { data: ticket, error: fetchErr } = await supabase
       .from('tickets')
       .select('id, voided, scanned, buyer_name, seat_number, purchase_id, seat_category_id')
@@ -1395,7 +1774,7 @@ router.patch('/tickets/:id/void', requireAdmin, async (req, res) => {
       return res.status(404).json({ error: 'Ticket not found' });
     }
 
-    if (ticket.scanned) {
+    if (ticket.scanned && !allowScanned) {
       return res.status(400).json({
         error: `Cannot void ticket ${ticket.seat_number} — it has already been scanned at the entry gate.`
       });
@@ -1405,7 +1784,7 @@ router.patch('/tickets/:id/void', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: `Ticket ${ticket.seat_number} is already voided.` });
     }
 
-    const { error: updateErr } = await supabase
+    let q = supabase
       .from('tickets')
       .update({
         voided:        true,
@@ -1413,12 +1792,21 @@ router.patch('/tickets/:id/void', requireAdmin, async (req, res) => {
         voided_by:     req.adminAccount || 'admin',
         seat_released: releaseSeat,
       })
-      .eq('id', ticket.id);
-
+      .eq('id', ticket.id)
+      .eq('voided', false);
+    if (!allowScanned) q = q.eq('scanned', false);
+    const { data: changed, error: updateErr } = await q.select('id');
     if (updateErr) throw updateErr;
+    if (!changed?.length) return res.status(409).json({error:'Ticket already scanned or voided.'});
 
-    if (releaseSeat && ticket.seat_category_id) {
-      await releaseSeatsAtomic(ticket.seat_category_id, 1);
+    if (ticket.scanned && allowScanned) {
+      supabase.from('ft_activity').insert({
+        actor: req.adminAccount || req.role || 'admin',
+        action: 'ticket_trial_voided',
+        target_type: 'ticket',
+        target_id: ticket.id,
+        details: { seatNumber: ticket.seat_number, releaseSeat, wasScanned: true },
+      }).then(() => {}).catch(() => {});
     }
 
     console.log(`⚠️ Ticket ${ticket.seat_number} (${ticket.buyer_name}) voided by ${req.adminAccount}${releaseSeat ? ' (seat released)' : ''}`);
@@ -1533,6 +1921,7 @@ router.post('/event-passes/pdf', requireAdmin, uploadPassTemplate.single('templa
     const downloadMode   = req.body.downloadMode || 'combined';
     const eventId        = req.body.eventId || null;
 
+    for (const pass of passes) pass.eventId = eventId
     // Record generated passes in purchases table (status: 'event_pass') for Dashboard tracking
     if (eventId) {
       const passRecords = passes.map(p => ({
@@ -1568,313 +1957,10 @@ router.post('/event-passes/pdf', requireAdmin, uploadPassTemplate.single('templa
 });
 
 // ============================================================
-// ON-SPOT EVENT DAY BILLING — Physical or E-Ticket + Invoice
-// ============================================================
-
-// GET /admin/on-spot-billing — list all saved on-spot invoices (admin + scanner)
-router.get('/on-spot-billing', async (req, res) => {
-  try {
-    const { eventId } = req.query;
-    let query = supabase
-      .from('purchases')
-      .select(`
-        *,
-        events (name, date, venue),
-        tickets (id, seat_number, scanned, seat_categories(name, price))
-      `)
-      .in('added_by', ['onspot_physical', 'onspot_eticket'])
-      .order('created_at', { ascending: false });
-
-    if (eventId) query = query.eq('event_id', eventId);
-
-    const { data, error } = await query;
-    if (error) throw error;
-    res.json(data || []);
-  } catch (err) {
-    console.error('On-spot billing list error:', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// POST /admin/on-spot-billing — create on-spot sale, save invoice, optionally mint & email e-ticket + invoice (admin + scanner)
-router.post('/on-spot-billing', async (req, res) => {
-  try {
-    const {
-      eventId,
-      categoryId,
-      quantity = 1,
-      unitPrice,
-      discount = 0,
-      totalAmount,
-      paymentMethod = 'cash',
-      deliveryType = 'physical', // 'physical' | 'eticket'
-      buyerName,
-      buyerEmail = '',
-      buyerPhone = '',
-      sendEmail = true,
-    } = req.body;
-
-    if (!eventId || !categoryId || !quantity || !buyerName) {
-      return res.status(400).json({ error: 'Event, category, quantity, and customer name are required' });
-    }
-
-    if (deliveryType === 'eticket' && !buyerEmail.trim()) {
-      return res.status(400).json({ error: 'Customer email is required to send an E-Ticket' });
-    }
-
-    const { data: category, error: catError } = await supabase
-      .from('seat_categories')
-      .select('*, events(*)')
-      .eq('id', categoryId)
-      .single();
-
-    if (catError || !category) {
-      return res.status(404).json({ error: 'Category not found' });
-    }
-
-    const qty = Number(quantity);
-    let reservedOnSpot = false;
-    if (deliveryType === 'eticket') {
-      const resv = await reserveSeatsAtomic(categoryId, qty);
-      if (!resv.ok) {
-        return res.status(400).json({ error: resv.error });
-      }
-      reservedOnSpot = true;
-    }
-
-    const effectiveUnit  = unitPrice != null ? Number(unitPrice) : Number(category.price);
-    const effectiveDisc  = Number(discount || 0);
-    const computedTotal  = totalAmount != null ? Number(totalAmount) : Math.max(0, effectiveUnit * qty - effectiveDisc);
-    const invoiceNumber  = `INV-${Date.now().toString().slice(-6)}`;
-    const cleanEmail     = buyerEmail.trim();
-    const storedEmail    = cleanEmail || `walkin-${invoiceNumber.toLowerCase()}@faisalabadtimes.co`;
-    const addedByTag     = deliveryType === 'physical' ? 'onspot_physical' : 'onspot_eticket';
-
-    const { data: purchase, error: purchaseError } = await supabase
-      .from('purchases')
-      .insert({
-        buyer_name:     buyerName.trim(),
-        buyer_email:    storedEmail,
-        buyer_phone:    buyerPhone.trim(),
-        event_id:       eventId,
-        category_id:    categoryId,
-        quantity:       qty,
-        total_amount:   computedTotal,
-        status:         'completed',
-        added_by:       addedByTag,
-        lemon_order_id: `${invoiceNumber}|${paymentMethod.toUpperCase()}`,
-      })
-      .select()
-      .single();
-
-    if (purchaseError) {
-      if (reservedOnSpot) await releaseSeatsAtomic(categoryId, qty);
-      throw purchaseError;
-    }
-
-    let issuedTickets = [];
-    let ticketPdfBuffer = null;
-
-    if (deliveryType === 'eticket') {
-      const { count } = await supabase
-        .from('tickets')
-        .select('id', { count: 'exact', head: true })
-        .eq('seat_category_id', categoryId);
-
-      const prefix  = category.name.toUpperCase().replace(/\s+/g, '').substring(0, 4);
-      const nextNum = (count || 0) + 1;
-      const rows    = [];
-
-      for (let i = 0; i < qty; i++) {
-        rows.push({
-          purchase_id:      purchase.id,
-          event_id:         eventId,
-          seat_category_id: categoryId,
-          seat_number:      `${prefix}-${String(nextNum + i).padStart(3, '0')}`,
-          buyer_name:       buyerName.trim(),
-          buyer_email:      storedEmail,
-          buyer_phone:      buyerPhone.trim() || null,
-          qr_code:          uuidv4(),
-        });
-      }
-
-      const { data: insertedTickets, error: ticketError } = await supabase
-        .from('tickets')
-        .insert(rows)
-        .select();
-
-      if (ticketError) throw ticketError;
-      issuedTickets = insertedTickets || [];
-      ticketPdfBuffer = await generateTicketPDF(issuedTickets, category.events, category);
-    }
-
-    const invoicePdfBuffer = await generateInvoicePDF({
-      invoiceNumber,
-      createdAt:     purchase.created_at,
-      buyerName:     buyerName.trim(),
-      buyerEmail:    storedEmail,
-      buyerPhone:    buyerPhone.trim(),
-      eventName:     category.events?.name,
-      eventVenue:    category.events?.venue,
-      eventDate:     category.events?.date,
-      categoryName:  category.name,
-      quantity:      qty,
-      unitPrice:     effectiveUnit,
-      discount:      effectiveDisc,
-      totalAmount:   computedTotal,
-      paymentMethod,
-      deliveryType,
-      seatNumbers:   issuedTickets.map(t => t.seat_number),
-    });
-
-    let emailSent = false;
-    if (cleanEmail && sendEmail !== false) {
-      await sendOnSpotInvoiceEmail({
-        buyerEmail: cleanEmail,
-        buyerName:  buyerName.trim(),
-        eventName:  category.events?.name || 'Event',
-        categoryName: category.name,
-        quantity:   qty,
-        totalAmount: computedTotal,
-        paymentMethod,
-        deliveryType,
-        invoiceNumber,
-        invoicePdfBuffer,
-        ticketPdfBuffer,
-      });
-      emailSent = true;
-    }
-
-    res.status(201).json({
-      purchase,
-      invoiceNumber,
-      emailSent,
-      tickets: issuedTickets,
-    });
-  } catch (err) {
-    console.error('On-spot billing error:', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// GET /admin/on-spot-billing/:id/invoice-pdf — download invoice PDF for a saved on-spot sale (admin + scanner)
-router.get('/on-spot-billing/:id/invoice-pdf', async (req, res) => {
-  try {
-    const { data: purchase, error } = await supabase
-      .from('purchases')
-      .select('*, events(*), tickets(seat_number, seat_categories(name, price))')
-      .eq('id', req.params.id)
-      .single();
-
-    if (error || !purchase) {
-      return res.status(404).json({ error: 'Invoice not found' });
-    }
-
-    let categoryName = purchase.tickets?.[0]?.seat_categories?.name || 'Ticket';
-    let unitPrice    = Number(purchase.tickets?.[0]?.seat_categories?.price || 0);
-
-    if ((!categoryName || unitPrice === 0) && purchase.category_id) {
-      const { data: cat } = await supabase
-        .from('seat_categories')
-        .select('name, price')
-        .eq('id', purchase.category_id)
-        .maybeSingle();
-      if (cat) {
-        categoryName = cat.name;
-        unitPrice = Number(cat.price);
-      }
-    }
-
-    const qty = purchase.quantity || purchase.tickets?.length || 1;
-    if (unitPrice === 0 && Number(purchase.total_amount) > 0) {
-      unitPrice = Math.round(Number(purchase.total_amount) / qty);
-    }
-
-    const [invPart, methodPart] = (purchase.lemon_order_id || '').split('|');
-    const invoiceNumber = invPart && invPart.startsWith('INV-')
-      ? invPart
-      : `INV-${purchase.id.slice(-6).toUpperCase()}`;
-    const paymentMethod = methodPart || 'CASH';
-    const deliveryType  = purchase.added_by === 'onspot_eticket' ? 'eticket' : 'physical';
-
-    const pdfBuffer = await generateInvoicePDF({
-      invoiceNumber,
-      createdAt:     purchase.created_at,
-      buyerName:     purchase.buyer_name,
-      buyerEmail:    purchase.buyer_email,
-      buyerPhone:    purchase.buyer_phone,
-      eventName:     purchase.events?.name,
-      eventVenue:    purchase.events?.venue,
-      eventDate:     purchase.events?.date,
-      categoryName,
-      quantity:      qty,
-      unitPrice,
-      discount:      Math.max(0, unitPrice * qty - Number(purchase.total_amount)),
-      totalAmount:   Number(purchase.total_amount),
-      paymentMethod,
-      deliveryType,
-      seatNumbers:   (purchase.tickets || []).map(t => t.seat_number),
-    });
-
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${invoiceNumber}.pdf"`);
-    res.send(pdfBuffer);
-  } catch (err) {
-    console.error('Invoice PDF download error:', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// DELETE /admin/on-spot-billing/:id — delete an on-spot invoice (admin only)
-router.delete('/on-spot-billing/:id', requireAdmin, async (req, res) => {
-  try {
-    const { data: purchase, error: fetchErr } = await supabase
-      .from('purchases')
-      .select('*, tickets(id, scanned, seat_category_id)')
-      .eq('id', req.params.id)
-      .in('added_by', ['onspot_physical', 'onspot_eticket'])
-      .single();
-
-    if (fetchErr || !purchase) {
-      return res.status(404).json({ error: 'On-spot invoice not found' });
-    }
-
-    const tickets = purchase.tickets || [];
-    if (tickets.some(t => t.scanned)) {
-      return res.status(400).json({ error: 'Cannot delete invoice: one or more tickets were already scanned at the gate' });
-    }
-
-    // If E-Tickets were minted, delete them and restore sold_seats
-    if (tickets.length > 0) {
-      const catId = tickets[0].seat_category_id || purchase.category_id;
-      const { error: delTicketsErr } = await supabase
-        .from('tickets')
-        .delete()
-        .eq('purchase_id', purchase.id);
-      if (delTicketsErr) throw delTicketsErr;
-
-      if (catId) {
-        await releaseSeatsAtomic(catId, tickets.length);
-      }
-    }
-
-    const { error: delErr } = await supabase
-      .from('purchases')
-      .delete()
-      .eq('id', purchase.id);
-
-    if (delErr) throw delErr;
-    res.json({ success: true });
-  } catch (err) {
-    console.error('Delete on-spot invoice error:', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
 // GET /admin/tickets/scanned-report?eventId=... — combined scan report across ALL devices (admin + scanner)
 router.get('/tickets/scanned-report', async (req, res) => {
   try {
-    const { eventId } = req.query;
+    const eventId=req.eventScope || req.query.eventId;
 
     const [eTickets, pTickets, batches] = await Promise.all([
       fetchAllAdminRows(() => {
@@ -1938,7 +2024,8 @@ router.get('/tickets/scanned-report', async (req, res) => {
       }),
     ].sort((a, b) => new Date(b.scannedAt || 0) - new Date(a.scannedAt || 0));
 
-    res.json({ total: combined.length, scans: combined });
+    const scans=req.role==='scanner' ? combined.map(r=>({...r,buyerName:'',assignedTo:''})) : combined;
+    res.json({ total: scans.length, scans });
   } catch (err) {
     console.error('Scanned report error:', err);
     res.status(500).json({ error: err.message });
@@ -1950,11 +2037,38 @@ router.get('/tickets/scanned-report', async (req, res) => {
 // Allows generating named Admin (with optional no-timer persistent mode)
 // and Scanner (always 1-hour timer) keys, plus instant revocation.
 // ============================================================
+const webPush=require('../services/webPush');
+router.get('/alerts',requireAdmin,async(req,res)=>{
+  const {data}=await supabase.from('admin_sessions').select('push_subscription').eq('session_id',req.sessionId).maybeSingle();
+  res.json({key:webPush.publicKey(),enabled:!!data?.push_subscription});
+});
+router.put('/alerts',requireAdmin,async(req,res)=>{
+  const sub=req.body?.subscription;
+  if(sub!==null && (!webPush.publicKey()||!webPush.valid(sub))) return res.status(400).json({error:'Unsupported push subscription'});
+  const {error}=await supabase.from('admin_sessions').update({push_subscription:sub}).eq('session_id',req.sessionId);
+  res.status(error?500:200).json({ok:!error});
+});
+
+router.get('/sessions', requireAdmin, async (req,res) => {
+  const {data,error} = await supabase.from('admin_sessions').select('session_id,admin_account,role,created_at,expires_at')
+    .eq('revoked',false).gte('expires_at',new Date().toISOString()).order('created_at',{ascending:false});
+  if (error) return res.status(503).json({error:'Session list unavailable'});
+  res.set('Cache-Control','no-store').json(data.map(({session_id,admin_account,role,created_at,expires_at})=>
+    ({session_id,admin_account,role,created_at,expires_at,current:session_id===req.sessionId})));
+});
+
+router.patch('/sessions/:id/revoke', requireAdmin, async (req,res) => {
+  const query = supabase.from('admin_sessions').update({revoked:true}).eq('revoked',false);
+  const {error} = await (req.params.id==='others' ? query.neq('session_id',req.sessionId) : query.eq('session_id',req.params.id));
+  if (error) return res.status(503).json({error:'Could not revoke session'});
+  res.json({success:true});
+});
+
 router.get('/keys', requireAdmin, async (_req, res) => {
   try {
     const { data, error } = await supabase
       .from('admin_access_keys')
-      .select('id, label, role, key_prefix, never_expires, is_active, created_by, last_used_at, created_at')
+      .select('id, label, role, event_id, key_prefix, never_expires, is_active, created_by, last_used_at, created_at')
       .order('created_at', { ascending: false });
     if (error) throw error;
     res.json(data || []);
@@ -1974,6 +2088,12 @@ router.post('/keys', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Role must be admin or scanner' });
     }
 
+    const eventId=role==='scanner'?req.body.eventId:null;
+    if(role==='scanner'){
+      if(!eventId) return res.status(400).json({error:'Choose the scanner event.'});
+      const {data:event}=await supabase.from('events').select('id').eq('id',eventId).maybeSingle();
+      if(!event) return res.status(400).json({error:'Invalid event.'});
+    }
     const prefixTag = role === 'admin' ? 'ft_adm_' : 'ft_scn_';
     const rawKey    = prefixTag + crypto.randomBytes(16).toString('hex');
     const keyHash   = crypto.createHash('sha256').update(rawKey).digest('hex');
@@ -1985,13 +2105,14 @@ router.post('/keys', requireAdmin, async (req, res) => {
       .insert({
         label:         cleanLabel,
         role,
+        event_id:eventId,
         key_hash:      keyHash,
         key_prefix:    keyPrefix,
         never_expires: isPersistent,
         is_active:     true,
         created_by:    req.adminAccount || 'admin',
       })
-      .select('id, label, role, key_prefix, never_expires, is_active, created_by, last_used_at, created_at')
+      .select('id, label, role, event_id, key_prefix, never_expires, is_active, created_by, last_used_at, created_at')
       .single();
 
     if (error) throw error;
@@ -2013,14 +2134,12 @@ router.patch('/keys/:id/revoke', requireAdmin, async (req, res) => {
 
     const { error: uErr } = await supabase
       .from('admin_access_keys')
-      .update({ is_active: false })
+      .update({ is_active: false, revoked_by:req.adminAccount })
       .eq('id', keyRow.id);
     if (uErr) throw uErr;
 
-    // Revoke any active sessions issued for this key label
-    Promise.resolve(
-      supabase.from('admin_sessions').update({ revoked: true }).eq('admin_account', keyRow.label)
-    ).catch(() => {});
+    const {error:sessionError} = await supabase.from('admin_sessions').update({revoked:true}).eq('key_id',req.params.id);
+    if (sessionError) throw sessionError;
 
     res.json({ success: true });
   } catch (err) {
@@ -2035,15 +2154,16 @@ router.patch('/keys/:id/revoke', requireAdmin, async (req, res) => {
 // ============================================================
 router.get('/audit-logs', requireAdmin, async (_req, res) => {
   try {
-    const [printsRes, voidTicketsRes, voidPhysRes, keysRes, reviewsRes] = await Promise.all([
+    const [printsRes, voidTicketsRes, voidPhysRes, keysRes, reviewsRes, activityRes] = await Promise.all([
       supabase.from('physical_batch_print_logs').select('*').order('printed_at', { ascending: false }).limit(80),
       supabase.from('tickets').select('id, seat_number, buyer_name, voided_by, voided_at, seat_released, events(name)').eq('voided', true).order('voided_at', { ascending: false }).limit(80),
       supabase.from('physical_tickets').select('id, serial_code, voided_by, voided_at, events(name)').eq('status', 'void').order('voided_at', { ascending: false }).limit(80),
       supabase.from('admin_access_keys').select('id, label, role, is_active, never_expires, created_by, created_at').order('created_at', { ascending: false }).limit(50),
       supabase.from('purchases').select('id, buyer_name, status, reviewed_by, reviewed_at, total_amount, events(name)').order('created_at', { ascending: false }).limit(120),
+      supabase.from('ft_activity').select('*').order('timestamp',{ascending:false}).limit(200),
     ]);
 
-    const logs = [];
+    const logs = [...(activityRes.data || [])];
 
     (printsRes.data || []).forEach(l => logs.push({
       id:        `print-${l.id}`,
@@ -2076,12 +2196,12 @@ router.get('/audit-logs', requireAdmin, async (_req, res) => {
       id:        `key-${k.id}`,
       type:      'access_key',
       actor:     k.created_by || 'admin',
-      action:    `${k.is_active ? 'Created' : 'Revoked'} ${k.role} key "${k.label}"`,
-      detail:    k.never_expires ? 'Persistent (No Timer)' : (k.role === 'scanner' ? '1-hour timer' : '12-hour session'),
+      action:    `Created ${k.role} key "${k.label}"`,
+      detail:    k.never_expires ? 'Trusted device (30 days)' : (k.role === 'scanner' ? '1-hour timer' : '12-hour session'),
       timestamp: k.created_at,
     }));
 
-    (reviewsRes.data || []).filter(r => r.reviewed_at).forEach(r => logs.push({
+    (reviewsRes.data || []).filter(r => r.reviewed_at && !logs.some(l=>l.action?.includes(r.id))).forEach(r => logs.push({
       id:        `rev-${r.id}`,
       type:      'order_review',
       actor:     r.reviewed_by || 'admin',

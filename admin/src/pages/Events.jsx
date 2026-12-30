@@ -1,6 +1,6 @@
 import { useEffect, useState }                    from 'react'
 import { Link }                                   from 'react-router-dom'
-import { getAdminEvents, toggleEvent, deleteEvent, duplicateEvent } from '../lib/api'
+import { getAdminEvents, toggleEvent, deleteEvent, duplicateEvent, sendEventRecap, promoteEvent } from '../lib/api'
 import EventTable                                 from '../components/EventTable'
 
 export default function Events() {
@@ -90,6 +90,30 @@ export default function Events() {
     active: events.filter(e => e.is_active && new Date(e.date) >= new Date()).length,
     hidden: events.filter(e => !e.is_active).length,
     past:   events.filter(e => new Date(e.date) < new Date()).length,
+  }
+
+  async function handleSendRecap(event) {
+    if (!window.confirm(`Send a post-event Thank You & Upcoming Events email to all completed buyers of "${event.name}"?`)) return
+    try {
+      const res = await sendEventRecap(event.id)
+      setToast({ msg: `Recap email sent to ${res.sent} of ${res.totalUnique} unique buyer(s).`, type: 'success' })
+      setTimeout(() => setToast(null), 5000)
+    } catch (err) {
+      setToast({ msg: `Recap failed: ${err.message}`, type: 'error' })
+      setTimeout(() => setToast(null), 5000)
+    }
+  }
+
+  async function handlePromote(event) {
+    if (!window.confirm(`Send a promotional invite email for "${event.name}" to past Faisalabad Times buyers who haven't booked it yet?`)) return
+    try {
+      const res = await promoteEvent(event.id)
+      setToast({ msg: `Promotional email sent to ${res.sent} of ${res.totalUnique} past buyer(s).`, type: 'success' })
+      setTimeout(() => setToast(null), 5000)
+    } catch (err) {
+      setToast({ msg: `Promote failed: ${err.message}`, type: 'error' })
+      setTimeout(() => setToast(null), 5000)
+    }
   }
 
   return (
@@ -283,6 +307,8 @@ export default function Events() {
           onToggle={handleToggle}
           onDelete={handleDelete}
           onDuplicate={handleDuplicate}
+          onSendRecap={handleSendRecap}
+          onPromote={handlePromote}
           duplicatingId={duplicatingId}
         />
       </div>

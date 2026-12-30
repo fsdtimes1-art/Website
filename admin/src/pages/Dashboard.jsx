@@ -1,466 +1,181 @@
-import { useEffect, useState } from 'react'
-import { Link }                from 'react-router-dom'
-import { getDashboard }        from '../lib/api'
-import StatCard                from '../components/StatCard'
+import {EventChecklist} from '../components/OrderTools'
+import {CalendarPlus, ScanLine, RefreshCw, FileDown, ClipboardCheck, MessageCircle, Clock, Flag} from 'lucide-react'
+import {useState,useEffect} from 'react'
+import {Link,useSearchParams} from 'react-router-dom'
+import {getDashboard,recordCollection,closingPdf,getWaitlistReady,notifyEventWaitlist,retryFailedAlerts,runMaintenanceCleanup,getStorageHealth,purgeOldProofs} from '../lib/api'
+import './reports.css'
 
-export default function Dashboard() {
-  const [data,            setData]            = useState(null)
-  const [selectedEventId, setSelectedEventId] = useState('')
-  const [loading,         setLoading]         = useState(true)
-  const [error,           setError]           = useState(null)
-
-  useEffect(() => {
-    setLoading(true)
-    getDashboard(selectedEventId || null)
-      .then(setData)
-      .catch(err => setError(err.message))
-      .finally(() => setLoading(false))
-  }, [selectedEventId])
-
-  return (
-    <div style={{ padding: '36px 40px', maxWidth: '1200px' }}>
-
-      {/* ── Page header ── */}
-      <div style={{
-        display:        'flex',
-        justifyContent: 'space-between',
-        alignItems:     'flex-start',
-        marginBottom:   '36px',
-        flexWrap:       'wrap',
-        gap:            '16px',
-      }}>
-        <div>
-          <p style={{
-            color:         'var(--gray-mid)',
-            fontSize:      '11px',
-            fontWeight:    '600',
-            letterSpacing: '2px',
-            textTransform: 'uppercase',
-            marginBottom:  '6px',
-          }}>
-            Overview
-          </p>
-          <h1 style={{
-            fontFamily:    'var(--font-display)',
-            fontSize:      '40px',
-            letterSpacing: '3px',
-            color:         'var(--white)',
-            lineHeight:    '1',
-          }}>
-            DASHBOARD
-          </h1>
-        </div>
-
-        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-          <select
-            className="input"
-            value={selectedEventId}
-            onChange={e => setSelectedEventId(e.target.value)}
-            style={{ width: 'auto', minWidth: '210px', padding: '10px 14px', fontSize: '13px', cursor: 'pointer' }}
-          >
-            <option value="">All Events (Overall)</option>
-            {(data?.eventsList || []).map(ev => (
-              <option key={ev.id} value={ev.id}>{ev.name}</option>
-            ))}
-          </select>
-          <Link to="/events/new" className="btn-gold" style={{ fontSize: '13px', padding: '10px 20px' }}>
-            + New Event
-          </Link>
-          <Link to="/scan" className="btn-ghost" style={{ fontSize: '13px', padding: '10px 20px' }}>
-            📷 Scan Ticket
-          </Link>
-        </div>
-      </div>
-
-      {/* ── Loading ── */}
-      {loading && (
-        <div style={{ display: 'flex', justifyContent: 'center', padding: '100px 0' }}>
-          <div className="spinner" />
-        </div>
-      )}
-
-      {/* ── Error ── */}
-      {error && (
-        <div style={{
-          background:   'rgba(239,68,68,0.1)',
-          border:       '1px solid rgba(239,68,68,0.3)',
-          borderRadius: '10px',
-          padding:      '20px 24px',
-          color:        '#f87171',
-          fontSize:     '14px',
-          display:      'flex',
-          gap:          '10px',
-          alignItems:   'center',
-        }}>
-          <span>⚠️</span> {error}
-        </div>
-      )}
-
-      {data && (
-        <>
-          {/* ── E-Ticket stat cards ── */}
-          <div style={{
-            display:             'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-            gap:                 '20px',
-            marginBottom:        '16px',
-          }}>
-            <StatCard
-              label="Total Revenue"
-              value={`PKR ${Number(data.netRevenue ?? data.totalRevenue).toLocaleString()}`}
-              icon="💰"
-              sub={data.voidedRevenue > 0
-                ? `Gross PKR ${Number(data.totalRevenue).toLocaleString()} − PKR ${Number(data.voidedRevenue).toLocaleString()} voided`
-                : 'From completed purchases'}
-              highlight
-            />
-            <StatCard
-              label="E-Tickets Sold (Paid)"
-              value={data.totalTickets.toLocaleString()}
-              icon="🎟️"
-              sub={`${data.scannedTickets} entered · ${data.remainingTickets ?? Math.max(0, data.totalTickets - data.scannedTickets - (data.voidedTickets ?? 0))} remaining · ${data.prTickets ?? 0} PR/Comp`}
-            />
-            <StatCard
-              label="Active Events"
-              value={data.activeEvents}
-              icon="🎭"
-              sub={`${data.totalEvents} total events`}
-            />
-            <StatCard
-              label="Entry / Scan Rate"
-              value={
-                data.totalTickets > 0
-                  ? `${Math.round((data.scannedTickets / data.totalTickets) * 100)}%`
-                  : '—'
-              }
-              icon="📷"
-              sub={`${data.scannedTickets} entered of ${data.totalTickets}`}
-            />
-          </div>
-
-          {/* ── Physical Tickets section ── */}
-          {data.physicalTickets && (
-            <div style={{ marginBottom: '26px' }}>
-              <p style={{
-                color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600',
-                letterSpacing: '2px', textTransform: 'uppercase',
-                marginBottom: '12px', marginTop: '8px',
-              }}>
-                Physical Tickets {selectedEventId ? '(Selected Event)' : ''}
-              </p>
-              <div style={{
-                display:             'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-                gap:                 '12px',
-              }}>
-                {[
-                  { label: 'Total Generated', value: data.physicalTickets.total,     icon: '🖨️' },
-                  { label: 'Active / Sold',   value: data.physicalTickets.active,    icon: '✅' },
-                  { label: 'Entered (Scanned)', value: data.physicalTickets.scanned, icon: '📷' },
-                  { label: 'Remaining Entry', value: data.physicalTickets.remaining ?? Math.max(0, data.physicalTickets.active - data.physicalTickets.scanned), icon: '⏳' },
-                  { label: 'Inactive',        value: data.physicalTickets.inactive,  icon: '📋' },
-                  { label: 'Voided',          value: data.physicalTickets.voided,    icon: '❌' },
-                ].map((s, i) => (
-                  <div key={i} style={{
-                    background: 'var(--black-2)',
-                    border: '1px solid rgba(255,255,255,0.06)',
-                    borderRadius: '10px', padding: '14px 16px',
-                    display: 'flex', alignItems: 'center', gap: '12px',
-                  }}>
-                    <span style={{ fontSize: '20px' }}>{s.icon}</span>
-                    <div>
-                      <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1px', textTransform: 'uppercase' }}>
-                        {s.label}
-                      </p>
-                      <p style={{
-                        fontFamily: 'var(--font-display)', fontSize: '22px',
-                        letterSpacing: '1px', color: 'var(--white)',
-                      }}>
-                        {s.value ?? 0}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* ── Event Passes & On-Spot Billing section ── */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px', marginBottom: '32px' }}>
-            {/* Event Passes Breakdown */}
-            <div style={{
-              background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.06)',
-              borderRadius: '12px', padding: '18px 20px',
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                <p style={{ color: 'var(--gold)', fontSize: '10px', fontWeight: '700', letterSpacing: '2px', textTransform: 'uppercase' }}>
-                  🪪 Event Passes Generated
-                </p>
-                <span style={{ fontFamily: 'var(--font-display)', fontSize: '24px', color: 'var(--white)' }}>
-                  {data.eventPasses?.total ?? 0}
-                </span>
-              </div>
-              {Object.keys(data.eventPasses?.byType || {}).length === 0 ? (
-                <p style={{ color: 'var(--gray-dark)', fontSize: '12px' }}>No passes generated for this selection yet.</p>
-              ) : (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-                  {Object.entries(data.eventPasses.byType).map(([type, count]) => (
-                    <div key={type} style={{
-                      background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.08)',
-                      borderRadius: '8px', padding: '6px 12px', fontSize: '12px',
-                    }}>
-                      <span style={{ color: 'var(--gray-light)' }}>{type}: </span>
-                      <strong style={{ color: 'var(--gold)' }}>{count}</strong>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* On-Spot Event Day Billing */}
-            <div style={{
-              background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.06)',
-              borderRadius: '12px', padding: '18px 20px',
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                <p style={{ color: 'var(--gold)', fontSize: '10px', fontWeight: '700', letterSpacing: '2px', textTransform: 'uppercase' }}>
-                  💵 On-Spot Event Day Sales
-                </p>
-                <span style={{ fontFamily: 'var(--font-display)', fontSize: '22px', color: 'var(--gold)' }}>
-                  PKR {Number(data.onSpot?.revenue || 0).toLocaleString()}
-                </span>
-              </div>
-              <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-                <div style={{ background: 'var(--black-3)', borderRadius: '8px', padding: '8px 14px', fontSize: '12px' }}>
-                  <span style={{ color: 'var(--gray-mid)' }}>Physical Handed: </span>
-                  <strong style={{ color: 'var(--white)' }}>{data.onSpot?.physicalTicketsSold ?? 0} tickets</strong>
-                  <span style={{ color: 'var(--gray-dark)' }}> ({data.onSpot?.physicalCount ?? 0} invoices)</span>
-                </div>
-                <div style={{ background: 'var(--black-3)', borderRadius: '8px', padding: '8px 14px', fontSize: '12px' }}>
-                  <span style={{ color: 'var(--gray-mid)' }}>On-Spot E-Tickets: </span>
-                  <strong style={{ color: '#4ade80' }}>{data.onSpot?.eticketCount ?? 0} orders</strong>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* ── Divider ── */}
-          <div className="divider" style={{ marginBottom: '36px' }} />
-
-          {/* ── Per-event breakdown ── */}
-          <div style={{ marginBottom: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h2 style={{
-              fontFamily:    'var(--font-display)',
-              fontSize:      '22px',
-              letterSpacing: '2px',
-              color:         'var(--white)',
-            }}>
-              EVENT BREAKDOWN
-            </h2>
-            <Link
-              to="/events"
-              style={{
-                color:          'var(--gold)',
-                fontSize:       '13px',
-                textDecoration: 'none',
-                fontWeight:     '500',
-              }}
-            >
-              Manage Events →
-            </Link>
-          </div>
-
-          <div style={{
-            background:   'var(--black-2)',
-            border:       '1px solid rgba(255,255,255,0.06)',
-            borderRadius: '12px',
-            overflow:     'hidden',
-          }}>
-            {data.eventStats.length === 0 ? (
-              <div style={{ padding: '48px', textAlign: 'center', color: 'var(--gray-mid)' }}>
-                <p style={{ fontSize: '40px', marginBottom: '12px' }}>🎭</p>
-                <p>No events yet. <Link to="/events/new" style={{ color: 'var(--gold)' }}>Create one →</Link></p>
-              </div>
-            ) : (
-              <div style={{ overflowX: 'auto' }}>
-                <table className="table">
-                  <thead>
-                    <tr>
-                      <th>Event</th>
-                      <th>Date</th>
-                      <th>Tickets Sold</th>
-                      <th>Revenue</th>
-                      <th>Status</th>
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.eventStats.map(event => (
-                      <DashboardEventRow key={event.id} event={event} />
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
-          {/* ── Quick links ── */}
-          <div style={{
-            display:             'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-            gap:                 '16px',
-            marginTop:           '36px',
-          }}>
-            {[
-              { to: '/purchases', icon: '🧾', label: 'View All Purchases',  desc: 'Browse every ticket buyer' },
-              { to: '/scan',      icon: '📷', label: 'Scan Tickets',        desc: 'QR code entry scanner' },
-              { to: '/portfolio', icon: '🏆', label: 'Manage Portfolio',    desc: 'Add past event showcases' },
-              { to: '/events/new',icon: '➕', label: 'Create New Event',    desc: 'Set up ticketing in minutes' },
-            ].map(item => (
-              <Link
-                key={item.to}
-                to={item.to}
-                style={{
-                  display:       'flex',
-                  flexDirection: 'column',
-                  gap:           '8px',
-                  padding:       '20px',
-                  background:    'var(--black-2)',
-                  border:        '1px solid rgba(255,255,255,0.06)',
-                  borderRadius:  '10px',
-                  textDecoration:'none',
-                  transition:    'border-color 0.2s, transform 0.15s',
-                }}
-                onMouseEnter={e => {
-                  e.currentTarget.style.borderColor = 'rgba(245,158,11,0.3)'
-                  e.currentTarget.style.transform   = 'translateY(-2px)'
-                }}
-                onMouseLeave={e => {
-                  e.currentTarget.style.borderColor = 'rgba(255,255,255,0.06)'
-                  e.currentTarget.style.transform   = 'translateY(0)'
-                }}
-              >
-                <span style={{ fontSize: '24px' }}>{item.icon}</span>
-                <p style={{
-                  fontFamily:    'var(--font-display)',
-                  fontSize:      '16px',
-                  letterSpacing: '1px',
-                  color:         'var(--white)',
-                }}>
-                  {item.label}
-                </p>
-                <p style={{ color: 'var(--gray-mid)', fontSize: '12px' }}>
-                  {item.desc}
-                </p>
-              </Link>
-            ))}
-          </div>
-
-        </>
-      )}
-    </div>
-  )
+const n=x=>Number(x||0).toLocaleString('en-PK')
+function download(blob,name){
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(blob)
+  a.download='FT-'+name
+  a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000)
 }
-
-function DashboardEventRow({ event }) {
-  const isPast = new Date(event.date) < new Date()
-
-  const formattedDate = new Date(event.date).toLocaleDateString('en-PK', {
-    day:   'numeric',
-    month: 'short',
-    year:  'numeric',
-  })
-
-  return (
-    <tr>
-      <td>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <p style={{ color: 'var(--white)', fontSize: '14px', fontWeight: '500' }}>
-            {event.name}
-          </p>
-          {isPast && (
-            <span style={{
-              fontSize:   '10px',
-              color:      'var(--gray-mid)',
-              background: 'rgba(255,255,255,0.06)',
-              padding:    '1px 6px',
-              borderRadius: '10px',
-            }}>
-              PAST
-            </span>
+function Grid({title,cols,rows,action}) {
+  function csv(){
+    const cell=x=>'"'+(/^[\s]*[=+@-]/.test(String(x))&&typeof x==='string'?"'":'')+String(x??'').replaceAll('"','""')+'"'
+    const file=[cols,...rows].map(row=>row.map(cell).join(',')).join('\r\n')
+    download(new Blob(['\uFEFF',file],{type:'text/csv;charset=utf-8'}),title+'.csv')
+  }
+  return <section className="ft-box">
+    <header><h2>{title}</h2><button disabled={!rows.length} onClick={csv}>Export CSV</button></header>
+    {rows.length?<div className="ft-scroll"><table><thead><tr>{cols.map(x=><th key={x}>{x}</th>)}{action&&<th>Action</th>}</tr></thead>
+    <tbody>{rows.map((row,i)=><tr key={i}>{row.map((x,j)=><td key={j} data-col={cols[j]}>{typeof x==='number'?n(x):x}</td>)}{action&&<td data-col="Action">{action(i)}</td>}</tr>)}</tbody></table></div>:<p>No records for this selection.</p>}
+  </section>
+}
+function Numbers({rows}){
+  return <div className="ft-numbers">{rows.map(([label,value,hint])=><article key={label}>
+    <span>{label}</span><strong>{n(value)}</strong><small>{hint}</small></article>)}</div>
+}
+export default function Dashboard(){
+  const [params,setParams]=useSearchParams()
+  const eventId=params.get('event')||''
+  const view=params.get('view')||'electronic'
+  const liveMode=view==='live'
+  const range=params.get('range')||'all'
+  const [d,setData]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false)
+  const [revision,refresh]=useState(0),[target,setTarget]=useState(null)
+  const [time,setTime]=useState('')
+  const [waitlistReady,setWaitlistReady]=useState([])
+  const [notifyingId,setNotifyingId]=useState('')
+  const [retryingAlerts,setRetryingAlerts]=useState(false)
+  const [health,setHealth]=useState(null)
+  useEffect(()=>{
+    let live=true
+    setError('')
+    Promise.all([getDashboard(eventId,range),getWaitlistReady().catch(()=>[]),getStorageHealth().catch(()=>null)]).then(([result,wl,st])=>{
+      if(live){
+        setData(result)
+        setWaitlistReady(Array.isArray(wl)?wl:[])
+        setHealth(st)
+        setTime(new Date().toLocaleTimeString('en-PK',{hour:'2-digit',minute:'2-digit'}))
+      }
+    }).catch(e=>live&&setError(e.message))
+    return ()=>{live=false}
+  },[eventId,range,revision])
+  async function submit(e){
+    e.preventDefault()
+    const form=new FormData(e.currentTarget)
+    const amount=Number(form.get('amount'))*Number(form.get('direction'))
+    if(!window.confirm('Record PKR '+n(amount)+' for '+target.seller+'? This entry stays in the ledger.'))return
+    setBusy(true)
+    try{
+      await recordCollection({seller:target.seller,eventId:target.eventId,amount,reference:form.get('reference')})
+      setTarget(null);refresh(v=>v+1)
+    }catch(err){window.alert(err.message)}finally{setBusy(false)}
+  }
+  const p=d?.physicalTickets
+  const a=d?.analytics||{views:0,selects:0,checkouts:0,proofs:0,completed:0,conversionRate:0,byEvent:[]}
+  const tabs=[['electronic','E-tickets'],['paper','Physical tickets'],['gate','Attendance'],['analytics','Analytics'],['review','Review queue']].concat(d?.archive.length?[['archive','Archive']]:[])
+  return <div className="ft-reports">
+    <header><div><small>OPERATIONS</small><h1>{liveMode?'Event mode':'Event overview'}</h1></div>
+      <div className="ft-actions">
+        <select aria-label="Select event" value={eventId} onChange={e=>{setData(null);setParams({view,event:e.target.value})}}>
+          <option value="">All events</option>{d?.eventsList.map(e=><option key={e.id} value={e.id}>{e.name}</option>)}
+        </select>
+        <button onClick={()=>refresh(v=>v+1)}><RefreshCw size={15}/>Refresh</button>
+        <button className="primary" aria-pressed={liveMode} onClick={()=>setParams({view:liveMode?'electronic':'live',event:eventId})}>{liveMode?'Exit event mode':'Event mode'}</button>
+        {!liveMode && <button disabled={!d} onClick={async()=>{try{download(await closingPdf(eventId),'closing.pdf')}catch(err){setError(err.message)}}}><FileDown size={16}/>Closing PDF</button>}
+      </div>
+    </header>
+    <div className="ft-shortcuts">
+      {!liveMode && <Link to="/events/new"><CalendarPlus size={16}/>Create event</Link>}
+      {liveMode && <Link to={"/purchases?view=issues&event="+encodeURIComponent(eventId)}>Delivery issues</Link>}
+      {!d && <Link to={'/purchases?view=review&event='+encodeURIComponent(eventId)}>Review payments</Link>}
+      <Link to="/scan"><ScanLine size={16}/>Open scanner</Link>
+      {d && <small>Updated {time}</small>}
+    </div>
+    <EventChecklist key={eventId} eventId={eventId}/>
+    {error&&<p role="alert">{error}</p>}
+    {!d&&!error&&<p>Loading report...</p>}
+    {d&&<>
+      <div className="ft-tray">
+        <Link to={'/purchases?view=review&event='+encodeURIComponent(eventId)}><ClipboardCheck/>Review payments<b>{d.awaitingReview}</b></Link>
+        <Link to={'/purchases?view=whatsapp&event='+encodeURIComponent(eventId)}><MessageCircle/>WhatsApp<b>{d.whatsapp}</b></Link>
+        <Link to={'/purchases?view=holds&event='+encodeURIComponent(eventId)}><Clock/>Awaiting proof<b>{d.waiting}</b></Link>
+        <button onClick={()=>setParams({view:'review',event:eventId})}><Flag/>Flagged<b>{d.flags.length}</b></button>
+      </div>
+      {!liveMode && waitlistReady.length>0&&<div className="ft-waitlist-banner">
+        <div>
+          <strong>Seats reopened for waitlisted buyers</strong>
+          <span>{waitlistReady.map(w=>`${w.eventName}: ${w.waiting} waiting (${w.categories.join(', ')})`).join(' · ')}</span>
+        </div>
+        <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+          {waitlistReady.map(w=><button key={w.eventId} className="primary" disabled={notifyingId===w.eventId} onClick={async()=>{setNotifyingId(w.eventId);try{const res=await notifyEventWaitlist(w.eventId);window.alert(res.message||`Notified ${res.notified||0} waitlisted buyer(s).`);refresh(v=>v+1)}catch(err){window.alert(err.message)}finally{setNotifyingId('')}}}>
+            {notifyingId===w.eventId?'Sending…':`Notify ${w.eventName}`}
+          </button>)}
+        </div>
+      </div>}
+      {!liveMode && <nav aria-label="Reports">{tabs.map(([id,label])=><button key={id} aria-pressed={view===id} onClick={()=>setParams({view:id,event:eventId})}>{label}</button>)}</nav>}
+      {view==='electronic'&&<>
+        <Numbers rows={[
+          ['Ticket Sales (Excl. Fee)', d.netTicketSales ?? d.netRevenue, 'Client / ticket face value'],
+          ['Service Fees (FT) / PKR', d.netServiceFees ?? 0, 'Faisalabad Times charges'],
+          ['Net Gross / PKR', d.netRevenue, 'Ticket sales + service fees'],
+          ['Voided / Trial / PKR', d.voidedRevenue, n(d.voidedTickets)+(d.voidedTickets===1?' ticket':' tickets')],
+          ['Active e-tickets', d.paid+d.free, n(d.paid)+' paid / '+n(d.free)+' free'],
+        ]}/>
+        <Grid title="E-ticket sales" cols={['Event','Channel','Orders','Booked','Ticket Sales (Excl. Fee)','Service Fee (PKR)','Voided PKR','Net Gross (PKR)']} rows={d.closing.map(r=>[r.event,r.source,r.orders,r.qty,r.ticketSales??r.net,r.serviceFees??0,r.voidValue,r.net])}/>
+        <p>Ticket Sales exclude Faisalabad Times service fees; Net Gross includes both. Voids &amp; trial scans reduce net totals automatically. Physical receipts and historical invoices are excluded.</p>
+      </>}
+      {view==='paper'&&<>
+        <Numbers rows={[['Balance / PKR',p.balance,'Expected less received'],['Expected / PKR',p.expected,'Active paid stock'],['Received / PKR',p.received,'Distributor receipts'],['Active paper tickets',p.active,n(p.inactive)+' inactive / '+n(p.voided)+' void']]}/>
+        <Grid title="Distributor balances" cols={['Event','Distributor','Paid','Other','Expected','Received','Balance']} rows={d.distributors.map(r=>[r.event,r.seller||'Unassigned',r.paid,r.other,r.expected,r.received,r.balance])}
+          action={i=>d.distributors[i].seller?<button onClick={()=>setTarget(d.distributors[i])}>Record receipt</button>:<Link to="/physical-tickets">Assign</Link>}/>
+        <p>Expected uses face value at activation. PR, sponsor and complimentary stock have no expected cash. {p.estimated} older tickets use current prices. {p.unknown} lack price or batch information. Negative balances indicate a credit. Reconcile before changing a batch tag or seller.</p>
+        <Grid title="Collection history" cols={['Date (PKT)','Event','Distributor','Reference','PKR','Recorded by']} rows={[...d.receipts].sort((a,b)=>b.created_at.localeCompare(a.created_at)).map(r=>[new Date(r.created_at).toLocaleString('en-GB',{timeZone:'Asia/Karachi'}),r.event,r.seller,r.reference,r.amount,r.actor])}/>
+      </>}
+      {(liveMode || view==='gate')&&<>
+        <Numbers rows={[['E-ticket entries',d.scannedTickets,n(d.remainingTickets)+' remaining'],['Paper entries',p.scanned,n(p.remaining)+' remaining'],['Paper generated',p.total,n(p.active)+' active'],['Passes issued',d.eventPasses.reduce((s,r)=>s+r.count,0),'Reusable credentials']]}/>
+        <Grid title="Entry progress" cols={['Type','Entered','Remaining','Active']} rows={[[ 'E-ticket',d.scannedTickets,d.remainingTickets,d.paid+d.free],['Physical',p.scanned,p.remaining,p.active]]}/>
+        <Grid title="Event passes" cols={['Type','Issued']} rows={d.eventPasses.map(r=>[r.name,r.count])}/>
+      </>}
+      {view==='analytics'&&<>
+        <div className="ft-range-bar">
+          <span>Period:</span>
+          {[['today','Today'],['7d','Last 7 days'],['all','All time']].map(([r,label])=>
+            <button key={r} aria-pressed={range===r} onClick={()=>setParams({view:'analytics',event:eventId,range:r})}>{label}</button>
           )}
         </div>
-      </td>
-
-      <td>
-        <span style={{ color: 'var(--gray-light)', fontSize: '13px' }}>
-          {formattedDate}
-        </span>
-      </td>
-
-      <td>
-        <span style={{
-          fontFamily:    'var(--font-display)',
-          fontSize:      '18px',
-          letterSpacing: '1px',
-          color:         event.tickets_sold > 0 ? 'var(--white)' : 'var(--gray-dark)',
-        }}>
-          {event.tickets_sold.toLocaleString()}
-        </span>
-      </td>
-
-      <td>
-        <span style={{
-          fontFamily:    'var(--font-display)',
-          fontSize:      '18px',
-          letterSpacing: '1px',
-          color:         event.revenue > 0 ? 'var(--gold)' : 'var(--gray-dark)',
-        }}>
-          {event.revenue > 0 ? `PKR ${Number(event.revenue).toLocaleString()}` : '—'}
-        </span>
-      </td>
-
-      <td>
-        <span style={{
-          display:       'inline-flex',
-          alignItems:    'center',
-          gap:           '5px',
-          background:    event.is_active
-                           ? 'rgba(34,197,94,0.1)'
-                           : 'rgba(239,68,68,0.1)',
-          border:        event.is_active
-                           ? '1px solid rgba(34,197,94,0.3)'
-                           : '1px solid rgba(239,68,68,0.3)',
-          color:         event.is_active ? '#4ade80' : '#f87171',
-          fontSize:      '10px',
-          fontWeight:    '700',
-          letterSpacing: '0.5px',
-          padding:       '4px 10px',
-          borderRadius:  '20px',
-        }}>
-          <span style={{
-            width:        '5px',
-            height:       '5px',
-            borderRadius: '50%',
-            background:   event.is_active ? '#4ade80' : '#f87171',
-          }} />
-          {event.is_active ? 'LIVE' : 'HIDDEN'}
-        </span>
-      </td>
-
-      <td>
-        <Link
-          to={`/events/${event.id}/edit`}
-          style={{
-            color:          'var(--gold)',
-            fontSize:       '12px',
-            textDecoration: 'none',
-            fontWeight:     '500',
-          }}
-        >
-          Edit →
-        </Link>
-      </td>
-    </tr>
-  )
+        <Numbers rows={[['Event page views',a.views,'Unique session visits'],['Selected ticket',a.selects,'Added to order'],['Reached checkout',a.checkouts,n(a.abandoned||0)+' abandoned before proof'],['Conversion rate',a.conversionRate+'%',n(a.completed)+' completed / '+n(a.proofs)+' proofs']]}/>
+        <Grid title="Shopify-style Event Funnel" cols={['Event','Page Views','Selected Ticket','Reached Checkout','Abandoned','Proofs Submitted','Completed Orders','Conversion %']} rows={a.byEvent.filter(r=>!eventId||r.eventId===eventId).map(r=>[r.event,r.views,r.selects,r.checkouts,r.abandoned||0,r.proofs,r.completed,r.rate+'%'])}/>
+        <Grid title="Traffic & Promoter Sources (UTM)" cols={['Source (?utm_source= / ?ref=)','Page Views','Selected Ticket','Reached Checkout','Proofs Submitted','Paid Orders','Revenue (PKR)']} rows={(a.bySource||[]).map(s=>[s.source,s.views,s.selects,s.checkouts,s.proofs,s.orders||0,s.revenue||0])}/>
+        <p>Simple live funnel tracked directly on your website (no GA4 complexity). Session deduplication prevents page refreshes from inflating views.</p>
+      </>}
+      {view==='review'&&<>
+        <Numbers rows={[['Flagged orders',d.flags.length,'Check before approval'],['Incomplete issuance',d.missingTickets,'Check ticket delivery'],['Failed emails',d.failedEmails,'Retry from orders']]}/>
+        <div style={{display:'flex',gap:10,flexWrap:'wrap',marginBottom:12}}>
+          <button disabled={retryingAlerts} onClick={async()=>{setRetryingAlerts(true);try{await retryFailedAlerts();refresh(v=>v+1)}catch(err){window.alert(err.message)}finally{setRetryingAlerts(false)}}}>
+            {retryingAlerts?'Retrying alerts…':'Retry Failed Order Alerts'}
+          </button>
+          <button onClick={async()=>{try{const r=await runMaintenanceCleanup();window.alert(`Cleanup complete (${r.expired||0} expired holds cleared, old logs pruned).`);refresh(v=>v+1)}catch(err){window.alert(err.message)}}}>
+            🧹 Free Up Storage &amp; Old Logs
+          </button>
+          <button onClick={async()=>{if(!window.confirm('Purge payment proof images older than 30 days for completed/rejected orders? Order records remain safe.'))return;try{const r=await purgeOldProofs();window.alert(`Purged ${r.purged||0} old proof image(s).`);refresh(v=>v+1)}catch(err){window.alert(err.message)}}}>
+            🗑️ Purge Proofs &gt; 30 Days{health?.purgeableProofs ? ` (${health.purgeableProofs})` : ''}
+          </button>
+          <Link to={'/purchases?view=issues&event='+encodeURIComponent(eventId)} style={{alignSelf:'center'}}>Open delivery issues</Link>
+        </div>
+        {health&&<div className="ft-health-strip">
+          <span><strong>Supabase Free-Tier Health:</strong></span>
+          <span>Orders: {n(health.purchases)}</span>
+          <span>Tickets: {n(health.tickets)}</span>
+          <span>Analytics rows: {n(health.funnelRows)}</span>
+          <span>Audit rows: {n(health.activityRows)}</span>
+          <span>Old proofs (&gt;30d): {n(health.purgeableProofs)}</span>
+        </div>}
+        <Grid title="Payments to inspect" cols={['Reference','Review reason']} rows={d.flags.map(r=>[r.ref,r.reasons.join(', ')])} action={i=><Link to={'/purchases?view=review&q='+encodeURIComponent(d.flags[i].ref)}>Inspect</Link>}/>
+      </>}
+      {view==='archive'&&<Grid title="Historical invoices excluded from sales" cols={['Event','Reference','Type','Net PKR']} rows={d.archive.map(r=>[r.event,r.ref,r.type,r.net])}/>}
+    </>}
+    {target&&<dialog ref={el=>{if(el&&!el.open)el.showModal()}} onCancel={()=>setTarget(null)}>
+      <form onSubmit={submit}><h2>{target.seller}</h2><p>{target.event} / PKR {n(target.balance)} balance</p>
+      <label>Entry type<select name="direction"><option value="1">Payment received</option><option value="-1">Reverse collection</option></select></label>
+      <label>Amount (PKR)<input type="number" name="amount" required min="1" max="100000000"/></label>
+      <label>Unique receipt or correction reference<input name="reference" minLength={3} maxLength={64} required/></label>
+      <button disabled={busy} className="primary">Save entry</button><button type="button" disabled={busy} onClick={()=>setTarget(null)}>Cancel</button></form>
+    </dialog>}
+  </div>
 }

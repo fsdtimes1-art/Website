@@ -1,3 +1,5 @@
+import { getUtmSource } from './analytics'
+
 // VITE_USE_SAME_ORIGIN_API is enabled only for the Vercel review preview.
 // Production continues to use its existing VITE_API_URL configuration.
 const useSameOriginApi = import.meta.env.VITE_USE_SAME_ORIGIN_API === 'true'
@@ -49,7 +51,9 @@ export async function getEvents() {
 
 // Get single event by ID
 export async function getEvent(id) {
-  return request(`/events/${id}`)
+  const unlock = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('unlock') : ''
+  const qs = unlock ? `?unlock=${encodeURIComponent(unlock)}` : ''
+  return request(`/events/${id}${qs}`)
 }
 
 // ============================================================
@@ -69,7 +73,7 @@ export async function getPortfolio() {
 export async function createCheckout({
   eventId,
   categoryId,
-  quantity,
+  quantity, expectedSubtotal,
   buyerName,
   buyerEmail,
   buyerPhone,
@@ -80,7 +84,7 @@ export async function createCheckout({
     body: JSON.stringify({
       eventId,
       categoryId,
-      quantity,
+      quantity, expectedSubtotal,
       buyerName,
       buyerEmail,
       buyerPhone,
@@ -94,7 +98,7 @@ export async function createCheckout({
 export async function createWhatsappOrder({
   eventId,
   categoryId,
-  quantity,
+  quantity, expectedSubtotal,
   buyerName,
   buyerEmail,
   buyerPhone,
@@ -106,12 +110,13 @@ export async function createWhatsappOrder({
     body: JSON.stringify({
       eventId,
       categoryId,
-      quantity,
+      quantity, expectedSubtotal,
       buyerName,
       buyerEmail,
       buyerPhone,
       ticketNames,
-      promoCode
+      promoCode,
+      utmSource: getUtmSource()
     })
   })
 }
@@ -125,7 +130,7 @@ export async function getPaymentSession(sessionId) {
 export async function reserveDirectTransfer({
   eventId,
   categoryId,
-  quantity,
+  quantity, expectedSubtotal,
   buyerName,
   buyerEmail,
   buyerPhone,
@@ -137,12 +142,13 @@ export async function reserveDirectTransfer({
     body: JSON.stringify({
       eventId,
       categoryId,
-      quantity,
+      quantity, expectedSubtotal,
       buyerName,
       buyerEmail,
       buyerPhone,
       ticketNames,
       promoCode,
+      utmSource: getUtmSource(),
     }),
   })
 }
@@ -164,7 +170,7 @@ export async function joinEventWaitlist({ eventId, categoryId, name, email, phon
 export async function claimFreeOrder({
   eventId,
   categoryId,
-  quantity,
+  quantity, expectedSubtotal,
   buyerName,
   buyerEmail,
   buyerPhone,
@@ -176,12 +182,13 @@ export async function claimFreeOrder({
     body: JSON.stringify({
       eventId,
       categoryId,
-      quantity,
+      quantity, expectedSubtotal,
       buyerName,
       buyerEmail,
       buyerPhone,
       ticketNames,
       promoCode,
+      utmSource: getUtmSource(),
     }),
   })
 }
@@ -206,17 +213,21 @@ export async function submitDirectTransferProof({ purchaseId, accessToken, trans
   return data
 }
 
-export async function getPrivateOrder({ purchaseId, token, email }) {
-  const qs = new URLSearchParams()
-  if (token) qs.set('token', token)
-  if (email) qs.set('email', email)
-  return request(`/payments/order/${purchaseId}?${qs.toString()}`)
+export async function getPrivateOrder({ purchaseId, token }) {
+  return request('/payments/order/'+encodeURIComponent(purchaseId),{headers:{Authorization:'Bearer '+token},cache:'no-store'})
 }
 
 export async function lookupPrivateOrder({ orderRef, email }) {
   return request('/payments/order/lookup', {
     method: 'POST',
     body: JSON.stringify({ orderRef, email }),
+  })
+}
+
+export async function cancelDirectTransfer({ purchaseId, accessToken }) {
+  return request(`/payments/direct-transfer/${encodeURIComponent(purchaseId)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({ accessToken }),
   })
 }
 
@@ -242,17 +253,22 @@ export function getFeesTotal(serviceFee = DEFAULT_SERVICE_FEE, quantity = 1) {
   return feePerCategoryUnit * Number(quantity)
 }
 
-export function computeDiscountAmount(subtotal, discounts = []) {
-  const amount = (discounts || []).reduce((sum, d) => {
+export function computeDiscountAmount(subtotal, discounts = [], event = null, quantity = 1) {
+  let amount = (discounts || []).reduce((sum, d) => {
     const val = Number(d.value) || 0
     return sum + (d.type === 'percent' ? (subtotal * val / 100) : val)
   }, 0)
+  const gMin = Number(event?.group_min_qty || 0)
+  const gPct = Number(event?.group_discount_percent || 0)
+  if (gMin >= 2 && gPct > 0 && gPct <= 100 && Number(quantity || 1) >= gMin) {
+    amount += Math.round((subtotal * gPct) / 100)
+  }
   return Math.min(amount, subtotal)
 }
 
-export function getOrderTotals(price, quantity, discounts = [], serviceFee = DEFAULT_SERVICE_FEE) {
-  const subtotal = Number(price) * quantity
-  const discountAmount = computeDiscountAmount(subtotal, discounts)
+export function getOrderTotals(price, quantity, discounts = [], serviceFee = DEFAULT_SERVICE_FEE, quotedSubtotal, event = null) {
+  const subtotal = quotedSubtotal ?? Number(price) * quantity
+  const discountAmount = computeDiscountAmount(subtotal, discounts, event, quantity)
   const fees = getFeesTotal(serviceFee, quantity)
   const total = Math.max(subtotal - discountAmount, 0) + fees
   return { subtotal, discountAmount, fees, total }

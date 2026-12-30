@@ -258,6 +258,9 @@ router.delete('/batches/:id', async (req, res) => {
       });
     }
 
+    const {data:used,error:checkError}=await supabase.from('physical_tickets').select('id').eq('batch_id',batchId).neq('status','inactive').limit(1);
+    if(checkError) throw checkError;
+    if(used?.length) return res.status(409).json({error:'Only unused batches can be deleted. Void stock to retain the financial history.'});
     // Delete tickets first, then the batch
     const { error: ticketDelErr } = await supabase
       .from('physical_tickets')
@@ -608,70 +611,11 @@ async function activateTicketsHelper(toActivate, adminAccount, force = false, as
     return { activated: 0 };
   }
 
-  // Group count by seat_category_id
-  const countByCat = {};
-  toActivate.forEach(t => {
-    countByCat[t.seat_category_id] = (countByCat[t.seat_category_id] || 0) + 1;
+  const {data,error} = await supabase.rpc('ft_physical_stock',{
+    p_ids:toActivate.map(t=>t.id),p_activate:true,p_actor:adminAccount || 'admin',p_force:force===true,p_seller:assignedTo || ''
   });
-
-  // 1. Validate seat limits FIRST (before mutating physical_tickets)
-  const catUpdates = [];
-  for (const [catId, qty] of Object.entries(countByCat)) {
-    const { data: cat, error: catErr } = await supabase
-      .from('seat_categories')
-      .select('id, name, sold_seats, total_seats')
-      .eq('id', catId)
-      .single();
-
-    if (catErr || !cat) throw catErr || new Error('Seat category not found');
-
-    const newSold = Number(cat.sold_seats || 0) + qty;
-    if (!force && newSold > Number(cat.total_seats || 0)) {
-      const remaining = Math.max(0, Number(cat.total_seats || 0) - Number(cat.sold_seats || 0));
-      const err = new Error(
-        `Activation would exceed total seats (${cat.total_seats}) for "${cat.name}". Only ${remaining} seat(s) remaining. Enable "Override seat limit" to activate anyway.`
-      );
-      err.statusCode = 400;
-      throw err;
-    }
-
-    catUpdates.push({
-      id:         catId,
-      sold_seats: newSold,
-      total_seats: Math.max(Number(cat.total_seats || 0), newSold),
-    });
-  }
-
-  // 2. Activate physical_tickets in chunks of 200
-  const ids   = toActivate.map(t => t.id);
-  const now   = new Date().toISOString();
-  const CHUNK = 200;
-
-  for (let i = 0; i < ids.length; i += CHUNK) {
-    const slice = ids.slice(i, i + CHUNK);
-    const { error: updateErr } = await supabase
-      .from('physical_tickets')
-      .update({
-        status:       'active',
-        activated_at: now,
-        activated_by: adminAccount || 'admin',
-        ...(assignedTo ? { assigned_to: assignedTo } : {}),
-      })
-      .in('id', slice);
-
-    if (updateErr) throw updateErr;
-  }
-
-  // 3. Update seat_categories sold_seats (and total_seats if force expanded it)
-  for (const upd of catUpdates) {
-    const { error: seatErr } = await supabase
-      .from('seat_categories')
-      .update({ sold_seats: upd.sold_seats, total_seats: upd.total_seats })
-      .eq('id', upd.id);
-    if (seatErr) throw seatErr;
-  }
-
-  return { activated: ids.length };
+  if (error) throw Object.assign(new Error(error.message),{statusCode:400});
+  return data;
 }
 
 // ============================================================
@@ -844,37 +788,11 @@ router.post('/tickets/void', async (req, res) => {
       });
     }
 
-    const activeCount = toVoid.filter(t => t.status === 'active').length;
-    const ids = toVoid.map(t => t.id);
-
-    const { error: updateErr } = await supabase
-      .from('physical_tickets')
-      .update({
-        status:    'void',
-        voided_at: new Date().toISOString(),
-        voided_by: req.adminAccount || 'admin',
-      })
-      .in('id', ids);
-
-    if (updateErr) throw updateErr;
-
-    // Decrement sold_seats for previously-active tickets that were voided
-    if (activeCount > 0) {
-      const { data: cat, error: catErr } = await supabase
-        .from('seat_categories')
-        .select('sold_seats')
-        .eq('id', batch.seat_category_id)
-        .single();
-
-      if (catErr) throw catErr;
-
-      await supabase
-        .from('seat_categories')
-        .update({ sold_seats: Math.max(0, cat.sold_seats - activeCount) })
-        .eq('id', batch.seat_category_id);
-    }
-
-    res.json({ voided: toVoid.length, activeDecrement: activeCount });
+    const {data,error} = await supabase.rpc('ft_physical_stock',{
+      p_ids:toVoid.map(t=>t.id),p_activate:false,p_actor:req.adminAccount || 'admin',p_force:false,p_seller:''
+    });
+    if (error) return res.status(409).json({error:error.message});
+    res.json(data);
   } catch (err) {
     console.error('Void serials error:', err);
     res.status(500).json({ error: err.message });

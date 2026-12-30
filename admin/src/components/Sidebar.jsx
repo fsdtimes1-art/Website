@@ -1,23 +1,33 @@
+import PrivacyMode from './PrivacyMode'
+import GlobalSearch from './GlobalSearch'
+import { PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+import {Globe,LogOut,LayoutDashboard,CalendarDays,ReceiptText,Ticket,Contact,ScanLine,Image,KeyRound,History,WifiOff,Mail} from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { clearStoredKey, getStoredLoginAt, getStoredRole }  from '../lib/api'
 
 const SCANNER_SESSION_MS = 60 * 60 * 1000 // 1 hour
 
+const sections = {
+  '/': 'Overview', '/purchases': 'Ticketing', '/scan': 'Gate operations',
+  '/promotions': 'Marketing', '/keys': 'Administration',
+}
+
 const NAV = [
-  { path: '/',                 icon: '📊', label: 'Dashboard'        },
-  { path: '/events',           icon: '🎭', label: 'Events'           },
-  { path: '/purchases',        icon: '🧾', label: 'Purchases'        },
-  { path: '/physical-tickets', icon: '🎟️', label: 'Physical Tickets' },
-  { path: '/event-passes',     icon: '🪪', label: 'Event Pass'       },
-  { path: '/on-spot-billing',  icon: '💵', label: 'On-Spot Billing'  },
-  { path: '/scan',             icon: '📷', label: 'Scan Ticket'      },
-  { path: '/portfolio',        icon: '🏆', label: 'Portfolio'        },
-  { path: '/keys',             icon: '🔑', label: 'Access Keys'      },
-  { path: '/audit-logs',       icon: '📜', label: 'Audit Log'        },
+  { path: '/',                 icon: LayoutDashboard, label: 'Dashboard'        },
+  { path: '/events',           icon: CalendarDays, label: 'Events'           },
+  { path: '/purchases',        icon: ReceiptText, label: 'E-ticket orders'        },
+  { path: '/physical-tickets', icon: Ticket, label: 'Physical Tickets' },
+  { path: '/event-passes',     icon: Contact, label: 'Event Pass'       },
+  { path: '/scan',             icon: ScanLine, label: 'Scan Ticket'      },
+  { path: '/venue-gate',       icon: WifiOff, label: 'Venue Gate (LAN)' },
+  { path: '/promotions',       icon: Mail, label: 'Promotional Mails' },
+  { path: '/portfolio',        icon: Image, label: 'Portfolio'        },
+  { path: '/keys',             icon: KeyRound, label: 'Access Keys'      },
+  { path: '/audit-logs',       icon: History, label: 'Audit Log'        },
 ]
 
-export default function Sidebar({ isOpen, onClose }) {
+export default function Sidebar({ isOpen, onClose, compact, toggleCompact }) {
   const location = useLocation()
   const navigate = useNavigate()
   const role     = getStoredRole()
@@ -36,9 +46,10 @@ export default function Sidebar({ isOpen, onClose }) {
     onClose?.()
   }
 
+  const focused = location.pathname === '/' && new URLSearchParams(location.search).get('view') === 'live'
   const visibleNav = role === 'scanner'
-    ? NAV.filter(item => item.path === '/scan' || item.path === '/on-spot-billing')
-    : NAV
+    ? NAV.filter(item => item.path === '/scan')
+    : focused ? NAV.filter(item => ['/', '/purchases', '/scan', '/event-passes'].includes(item.path)) : NAV
 
   const [remainingSec, setRemainingSec] = useState(null)
   useEffect(() => {
@@ -106,7 +117,7 @@ export default function Sidebar({ isOpen, onClose }) {
 
         <button
           onClick={onClose}
-          className="sidebar-close-btn"
+          aria-label="Close navigation" className="sidebar-close-btn"
           style={{
             background:     'transparent',
             border:         '1px solid rgba(255,255,255,0.1)',
@@ -127,7 +138,14 @@ export default function Sidebar({ isOpen, onClose }) {
       </div>
 
       {/* ── Nav links ── */}
-      <nav style={{
+      <div className="nav-tools">
+        {role !== 'scanner' && <GlobalSearch onClose={onClose}/>}
+        <button className="compact-toggle" onClick={toggleCompact} aria-label={compact?'Expand sidebar':'Collapse sidebar'} title={compact?'Expand sidebar':'Collapse sidebar'}>
+          {compact?<PanelLeftOpen size={18}/>:<PanelLeftClose size={18}/>}
+        </button>
+      </div>
+      {role !== 'scanner' && <PrivacyMode/>}
+      <nav aria-label="Main navigation" style={{
         flex:          1,
         padding:       '16px 12px',
         display:       'flex',
@@ -137,8 +155,11 @@ export default function Sidebar({ isOpen, onClose }) {
         {visibleNav.map(item => {
           const active = isActive(item.path)
           return (
+            <div key={item.path}>
+              {sections[item.path] && role !== "scanner" && <h2 className="nav-section">{sections[item.path]}</h2>}
             <Link
-              key={item.path}
+              aria-label={item.label} title={item.label}
+              aria-current={active?'page':undefined}
               to={item.path}
               onClick={handleNavClick}
               style={{
@@ -161,7 +182,7 @@ export default function Sidebar({ isOpen, onClose }) {
                 if (!active) e.currentTarget.style.background = 'transparent'
               }}
             >
-              <span style={{ fontSize: '16px', flexShrink: 0 }}>{item.icon}</span>
+              <item.icon size={18} strokeWidth={1.8} color={active?'var(--gold)':'#aab2be'} />
               <span style={{
                 fontFamily:    'var(--font-body)',
                 fontSize:      '14px',
@@ -182,6 +203,7 @@ export default function Sidebar({ isOpen, onClose }) {
                 }} />
               )}
             </Link>
+            </div>
           )
         })}
       </nav>
@@ -214,7 +236,7 @@ export default function Sidebar({ isOpen, onClose }) {
         {/* Hide client site link for scanner */}
         {role !== 'scanner' && (
           <a
-            href="https://faisalabadtimes.vercel.app"
+            title="View Client Site" aria-label="View Client Site" href="https://faisalabadtimes.vercel.app"
             target="_blank"
             rel="noreferrer"
             style={{
@@ -236,14 +258,14 @@ export default function Sidebar({ isOpen, onClose }) {
               e.currentTarget.style.borderColor = 'transparent'
             }}
           >
-            <span style={{ fontSize: '14px' }}>🌐</span>
+            <Globe size={16} color="var(--gray-mid)" />
             <span style={{ color: 'var(--gray-mid)', fontSize: '13px' }}>View Client Site</span>
             <span style={{ marginLeft: 'auto', color: 'var(--gray-dark)', fontSize: '11px' }}>↗</span>
           </a>
         )}
 
         <button
-          onClick={handleLogout}
+          title="Logout" aria-label="Logout" onClick={handleLogout}
           style={{
             display:        'flex',
             alignItems:     'center',
@@ -265,7 +287,7 @@ export default function Sidebar({ isOpen, onClose }) {
             e.currentTarget.style.borderColor = 'transparent'
           }}
         >
-          <span style={{ fontSize: '14px' }}>🚪</span>
+          <LogOut size={16} color="#f87171" />
           <span style={{ color: '#f87171', fontSize: '13px', fontWeight: '500' }}>Logout</span>
         </button>
       </div>

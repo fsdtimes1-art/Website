@@ -59,39 +59,16 @@ async function releasePromoCode(eventId, promoCode) {
   }
 }
 
-/**
- * Expires unpaid `awaiting_transfer` holds whose `hold_expires_at` has passed
- * AND `proof_submitted_at` is NULL (never expires orders with submitted proof).
- * Uses conditional update so seats and promo uses are released at most once.
- */
+// The ft_checkout_stock trigger releases inventory inside the same transaction.
+// Never expire any order that already has an uploaded payment screenshot.
 async function expireUnpaidHolds() {
-  const nowIso = new Date().toISOString();
-  const { data: candidates, error } = await supabase
-    .from('purchases')
-    .select('id, event_id, category_id, quantity, promo_code, hold_expires_at, proof_submitted_at')
-    .eq('status', 'awaiting_transfer')
+  const {data,error} = await supabase.from('purchases').update({status:'expired'})
+    .in('status',['awaiting_transfer','correction_requested'])
     .is('proof_submitted_at', null)
-    .lt('hold_expires_at', nowIso);
-
-  if (error || !candidates || candidates.length === 0) return 0;
-
-  let expiredCount = 0;
-  for (const p of candidates) {
-    const { data: updated } = await supabase
-      .from('purchases')
-      .update({ status: 'expired' })
-      .eq('id', p.id)
-      .eq('status', 'awaiting_transfer')
-      .is('proof_submitted_at', null)
-      .select('id');
-
-    if (updated && updated.length > 0) {
-      await releaseSeatsAtomic(p.category_id, p.quantity || 1);
-      if (p.promo_code) await releasePromoCode(p.event_id, p.promo_code);
-      expiredCount++;
-    }
-  }
-  return expiredCount;
+    .is('proof_storage_path', null)
+    .lt('hold_expires_at',new Date().toISOString()).select('id');
+  if (error) throw error;
+  return data.length;
 }
 
 module.exports = {

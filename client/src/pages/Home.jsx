@@ -1,3 +1,4 @@
+import {lowestPrice} from '../lib/pricing'
 /**
  * Midnight Circuit home: real EventFlow data is shown in an event-first, dark neon-blue landing page.
  * The hero uses a calm, automatic carousel of real active events; it preserves the reference card composition, ticket navigation, and reduced-motion preference. The portfolio section uses live client/project records only.
@@ -14,23 +15,18 @@ const SERVICES = [
   { number: '04', eyebrow: 'Partners', title: 'Event management', text: 'Bring a complex event together with one experienced point of contact for planning, audiences, and operations.', tags: ['Venue support', 'Event partnerships', 'On-ground team'] },
 ]
 
-const REVIEW_EVENTS = [
-  { id: 'review-afterglow', is_review_fixture: true, name: 'Afterglow: Live Under the Sky', image_url: 'https://images.unsplash.com/photo-1501386761578-eac5c94b800a?auto=format&fit=crop&w=1400&q=88', date: '2026-09-20T20:00:00+05:00', venue: 'Faisalabad Arts Council', seat_categories: [{ id: 'review-vip', name: 'VIP', price: 3500, total_seats: 100, sold_seats: 42 }] },
-  { id: 'review-comedy', is_review_fixture: true, name: 'The City Laughs Back', image_url: 'https://images.unsplash.com/photo-1527224857830-43a7acc85260?auto=format&fit=crop&w=1400&q=88', date: '2026-09-26T19:30:00+05:00', venue: 'Kohinoor City, Faisalabad', seat_categories: [{ id: 'review-general', name: 'General', price: 1800, total_seats: 200, sold_seats: 185 }] },
-  { id: 'review-workshop', is_review_fixture: true, name: 'Ink, Colour & Your Own Rules', image_url: 'https://images.unsplash.com/photo-1547891654-e66ed7ebb968?auto=format&fit=crop&w=1400&q=88', date: '2026-09-27T14:00:00+05:00', venue: 'Canal Road Studio', seat_categories: [{ id: 'review-studio', name: 'Studio pass', price: 2200, total_seats: 40, sold_seats: 9 }] },
-]
 
 const EVENT_AUTOPLAY_MS = 5000 // 5s — enough to read the event name
 
 function eventMeta(event) {
   const date = new Date(event.date)
   if (Number.isNaN(date.getTime())) return 'Date and time to be announced'
-  return `${date.toLocaleDateString('en-PK', { day: 'numeric', month: 'short', year: 'numeric' })} \u00b7 ${date.toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' })}`
+  return `${date.toLocaleDateString('en-PK', { timeZone:'Asia/Karachi', day: 'numeric', month: 'short', year: 'numeric' })} \u00b7 ${date.toLocaleTimeString('en-PK', { timeZone:'Asia/Karachi', hour: '2-digit', minute: '2-digit' })}`
 }
 
 function cheapestTicket(event) {
-  const prices = (event.seat_categories || []).map(category => Number(category.price)).filter(Number.isFinite)
-  return prices.length ? `From PKR ${Math.min(...prices).toLocaleString()}` : 'View tickets'
+  const price=lowestPrice(event)
+  return price==null?'View tickets':'From PKR '+price.toLocaleString()
 }
 
 export default function Home() {
@@ -38,11 +34,10 @@ export default function Home() {
   const [portfolio, setPortfolio] = useState([])
   const [loadingEvents, setLoadingEvents] = useState(true)
   const [eventIndex, setEventIndex] = useState(0)
-  const [reviewMode, setReviewMode] = useState(false)
   const [isEventCarouselPaused, setIsEventCarouselPaused] = useState(false)
 
   useEffect(() => {
-    getEvents().then(data => setEvents(Array.isArray(data) ? data : [])).catch(() => { setEvents(REVIEW_EVENTS); setReviewMode(true) }).finally(() => setLoadingEvents(false))
+    getEvents().then(data => setEvents(Array.isArray(data) ? data : [])).catch(() => { setEvents([]) }).finally(() => setLoadingEvents(false))
     getPortfolio().then(data => setPortfolio(Array.isArray(data) ? data : [])).catch(() => setPortfolio([]))
   }, [])
 
@@ -92,14 +87,25 @@ export default function Home() {
     <style>{homeCss}</style>
     <style>{eventCarouselCss}</style>
     <style>{portfolioCarouselCss}</style>
+    <style>{`
+     .mc-event-banner .mc-feature-content h2{line-height:1.08;max-height:none;overflow:visible}
+     .mc-event-banner .mc-feature-content>div{display:flex;flex-wrap:wrap;gap:8px}
+     .mc-event-banner .mc-feature-content>div span{display:inline!important;color:#ddeaf6;font-size:11px}
+     .mc-event-banner .mc-feature-image,.pp-scope .pp-image-fallback{background:radial-gradient(ellipse at 85% 5%,#06576e,transparent 65%),repeating-radial-gradient(circle at 100% 0%,#143853 0 1px,#081724 2px 18px)}
+     .ft-home-actions{display:flex;gap:10px;margin:22px 0 14px;flex-wrap:wrap}
+     .ft-home-actions a{display:inline-flex;align-items:center;justify-content:center;border-radius:12px;font:700 14px/1.2 sans-serif;text-decoration:none;padding:14px 20px;border:1px solid #31546b;color:#f2fcff}
+     .ft-home-actions a:first-child{background:#65e4fa;color:#091a29;border-color:transparent}
+     .ft-home-actions a:hover{border-color:white}
+     @media(max-width:700px){.ft-home-actions{margin:16px 0 0}.ft-home-actions a{font-size:13px;padding:13px 16px}}
+    `}</style>
 
     <section className="mc-event-banner">
       <div className="container mc-event-shell">
         <div className="mc-event-copy">
-          <p className="mc-kicker"><i /> Ongoing events</p>
+          <p className="mc-kicker"><i /> Upcoming events</p>
           <h1>THE CITY<br />IS <em>LIVE.</em></h1>
-          <p className="mc-lead">Find the next room, stage, or city moment worth showing up for.</p>
-          <Link className="mc-text-link" to="/events">Explore all events <span>&#x2192;</span></Link>
+          <p className="mc-lead">Discover local events, compare tickets and plan your visit.</p>
+          <div className="ft-home-actions"><Link to="/events">Explore events →</Link><Link to="/my-tickets">My tickets</Link></div>
           {carouselEvents.length > 1 && <div className="mc-banner-counter"><span>{String(eventIndex + 1).padStart(2, '0')}</span><i /><b>{String(carouselEvents.length).padStart(2, '0')}</b><div className="mc-counter-controls"><button type="button" onClick={() => setEventIndex(index => (index - 1 + carouselEvents.length) % carouselEvents.length)} aria-label="Previous event">Prev</button><button type="button" onClick={() => setEventIndex(index => (index + 1) % carouselEvents.length)} aria-label="Next event">Next</button></div></div>}
         </div>
 
@@ -108,7 +114,7 @@ export default function Home() {
             {featured.image_url ? <img src={featured.image_url} alt={featured.name} /> : <div className="mc-feature-image" />}
             <div className="mc-feature-overlay" />
             <div className="mc-feature-badge"><i /> Live listing</div>
-            <div className="mc-feature-content"><p>Featured this week</p><h2>{featured.name}</h2><div><span>{eventMeta(featured)}{reviewMode && ' \u00b7 Review preview'}</span><strong>{cheapestTicket(featured)}</strong></div></div>
+            <div className="mc-feature-content"><p>Featured event</p><h2>{featured.name}</h2><div><span>{eventMeta(featured)}</span><strong>{cheapestTicket(featured)}</strong></div></div>
           </Link>
           {carouselEvents.length > 1 && <div className="mc-carousel-dots" aria-label="Choose a live event">{carouselEvents.map((event, index) => <button type="button" key={event.id} onClick={() => setEventIndex(index)} aria-label={`Show ${event.name}`} aria-pressed={index === eventIndex} className={index === eventIndex ? 'is-active' : ''} />)}</div>}
         </div> : <div className="mc-event-placeholder mc-empty-event"><p className="mc-kicker"><i /> Event desk</p><h2>New event listings will appear here.</h2><Link to="/events" className="mc-text-link">Browse events <span>&#x2192;</span></Link></div>}

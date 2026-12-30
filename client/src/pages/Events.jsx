@@ -1,17 +1,10 @@
+import {lowestPrice,activeOffer} from '../lib/pricing'
 /* v4 — search, skeleton, pulse badge, countdown, SEO */
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Helmet } from 'react-helmet-async'
 import { getEvents, getEventSlug } from '../lib/api'
 
-const REVIEW_EVENTS = [
-  { id: 'review-afterglow', is_review_fixture: true, name: 'Afterglow: Live Under the Sky', image_url: 'https://images.unsplash.com/photo-1501386761578-eac5c94b800a?auto=format&fit=crop&w=1400&q=88', date: '2026-09-20T20:00:00+05:00', venue: 'Faisalabad Arts Council', seat_categories: [{ id: 'review-vip', name: 'VIP', price: 3500, total_seats: 100, sold_seats: 42 }] },
-  { id: 'review-comedy', is_review_fixture: true, name: 'The City Laughs Back', image_url: 'https://images.unsplash.com/photo-1527224857830-43a7acc85260?auto=format&fit=crop&w=1400&q=88', date: '2026-09-26T19:30:00+05:00', venue: 'Kohinoor City, Faisalabad', seat_categories: [{ id: 'review-general', name: 'General', price: 1800, total_seats: 200, sold_seats: 185 }] },
-  { id: 'review-workshop', is_review_fixture: true, name: 'Ink, Colour & Your Own Rules', image_url: 'https://images.unsplash.com/photo-1547891654-e66ed7ebb968?auto=format&fit=crop&w=1400&q=88', date: '2026-09-27T14:00:00+05:00', venue: 'Canal Road Studio, Faisalabad', seat_categories: [{ id: 'review-studio', name: 'Studio pass', price: 2200, total_seats: 40, sold_seats: 9 }] },
-  { id: 'review-market', is_review_fixture: true, name: 'Night Market: Editions 04', image_url: 'https://images.unsplash.com/photo-1519671482749-fd09be7ccebf?auto=format&fit=crop&w=1400&q=88', date: '2026-09-28T16:00:00+05:00', venue: 'D Ground, Faisalabad', seat_categories: [{ id: 'review-entry', name: 'Entry', price: 750, total_seats: 500, sold_seats: 500 }] },
-  { id: 'review-vinyl', is_review_fixture: true, name: 'An Evening With Vinyl', image_url: 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?auto=format&fit=crop&w=1400&q=88', date: '2026-10-03T20:30:00+05:00', venue: 'Jinnah Colony, Faisalabad', seat_categories: [{ id: 'review-listening', name: 'Listening room', price: 1600, total_seats: 70, sold_seats: 24 }] },
-  { id: 'review-club', is_review_fixture: true, name: 'Slow Mornings Club', image_url: 'https://images.unsplash.com/photo-1499750310107-5fef28a66643?auto=format&fit=crop&w=1400&q=88', date: '2026-10-05T11:00:00+05:00', venue: 'The Lyallpur Galleria', seat_categories: [{ id: 'review-pass', name: 'Day pass', price: 1200, total_seats: 80, sold_seats: 15 }] },
-]
 
 function isPast(event) {
   if (!event.date) return false
@@ -31,8 +24,8 @@ function dateDetails(value) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return { day: 'Date TBA', time: '' }
   return {
-    day:  date.toLocaleDateString('en-PK', { day: 'numeric', month: 'short' }),
-    time: date.toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' }),
+    day:  date.toLocaleDateString('en-PK', { timeZone:'Asia/Karachi', day: 'numeric', month: 'short' }),
+    time: date.toLocaleTimeString('en-PK', { timeZone:'Asia/Karachi', hour: '2-digit', minute: '2-digit' }),
   }
 }
 
@@ -53,12 +46,12 @@ function EventTicketCard({ event, index, now }) {
   const { soldOut, almostGone } = availability(event)
   const past     = isPast(event)
   const isReview = event.is_review_fixture === true
-  const price    = event.seat_categories?.length ? Math.min(...event.seat_categories.map(c => Number(c.price))) : null
+  const price = lowestPrice(event)
   const { day, time } = dateDetails(event.date)
   const countdown = !past ? getCountdown(event.date) : null
 
-  const isClickable = !past && !soldOut
-  const badge   = past ? 'Ended' : soldOut ? 'Sold out' : almostGone ? 'Almost gone' : 'Live'
+  const isClickable = !past
+  const badge   = past ? 'Ended' : soldOut ? 'Sold out' : event.seat_categories?.some(c=>activeOffer(c)&&c.total_seats>c.sold_seats) ? 'Early bird' : almostGone ? 'Almost gone' : 'On sale'
   const Wrapper = isClickable ? Link : 'article'
   const props   = isClickable ? { to: `/events/${getEventSlug(event)}`, state: isReview ? { reviewEvent: event } : undefined } : {}
 
@@ -67,7 +60,7 @@ function EventTicketCard({ event, index, now }) {
     <div className="pp-card-overlay" />
     <span className={`pp-card-live ${past ? 'pp-card-ended' : ''}`}>{!past && <i />} {badge}</span>
     <span className="pp-card-code">FSD // {String(index + 1).padStart(2, '0')}</span>
-    <div className="pp-card-caption"><p>{event.seat_categories?.[0]?.name || 'Event ticket'}</p><h3>{event.name}</h3><div><span>&#9711; {day}{time && ` · ${time}`}</span>{countdown && <span className="pp-countdown">⏱ {countdown}</span>}</div><strong>{past ? 'Event ended' : soldOut ? 'Tickets unavailable' : price !== null ? `From PKR ${price.toLocaleString()}` : 'View tickets'}{isClickable && ' \u2192'}</strong></div>
+    <div className="pp-card-caption"><p>{[event.event_type,event.venue].filter(Boolean).join(' · ') || 'Event'}</p><h3>{event.name}</h3><div><span>&#9711; {day}{time && ` · ${time}`}</span>{countdown && <span className="pp-countdown">⏱ {countdown}</span>}</div><strong>{past ? 'Event ended' : soldOut ? 'Join waitlist' : price !== null ? `From PKR ${price.toLocaleString()}` : 'View tickets'}{isClickable && ' \u2192'}</strong></div>
   </Wrapper>
 }
 
@@ -78,8 +71,7 @@ function SkeletonCard() {
 export default function Events() {
   const [events,     setEvents]     = useState([])
   const [loading,    setLoading]    = useState(true)
-  const [error,      setError]      = useState(null)
-  const [reviewMode, setReviewMode] = useState(false)
+  const [error,setError] = useState(null)
   const [tab,        setTab]        = useState('live')
   const [search,     setSearch]     = useState('')
   const [now,        setNow]        = useState(Date.now())
@@ -87,7 +79,7 @@ export default function Events() {
   useEffect(() => {
     getEvents()
       .then(data => setEvents(Array.isArray(data) ? data : []))
-      .catch(() => { setEvents(REVIEW_EVENTS); setReviewMode(true) })
+      .catch(() => { setError('Please refresh or try again shortly.') })
       .finally(() => setLoading(false))
   }, [])
 
@@ -101,14 +93,21 @@ export default function Events() {
   const pastEvents    = events.filter(e =>  isPast(e))
   const baseEvents    = tab === 'past' ? pastEvents : liveEvents
 
-  // Search filter
-  const visibleEvents = search.trim()
-    ? baseEvents.filter(e => e.name?.toLowerCase().includes(search.toLowerCase()) || e.venue?.toLowerCase().includes(search.toLowerCase()))
-    : baseEvents
-
+  const [filters,setFilters]=useState({date:'',type:'',venue:'',price:''})
+  const update=(key,value)=>setFilters(f=>({...f,[key]:value}))
+  const clear=()=>{setSearch('');setFilters({date:'',type:'',venue:'',price:''})}
+  const names=key=>[...new Set(baseEvents.map(e=>e[key]).filter(Boolean))].sort()
+  const visibleEvents = baseEvents.filter(e=>{
+    const date=new Date(e.date)
+    if(filters.date&&(!Number.isFinite(+date)||new Date(+date+18000000).toISOString().slice(0,10)!==filters.date))return false
+    if(filters.type&&filters.type!==e.event_type)return false
+    if(filters.venue&&filters.venue!==e.venue)return false
+    if(filters.price!==''&&(lowestPrice(e)==null||lowestPrice(e)>Number(filters.price)))return false
+    return [e.name,e.venue,e.event_type].join(' ').toLowerCase().includes(search.trim().toLowerCase())
+  }).sort((a,b)=>(tab==='past'?-1:1)*(Date.parse(a.date)-Date.parse(b.date)))
   const featured     = liveEvents.find(e => e.is_featured)
                     || liveEvents.find(e => !availability(e).soldOut)
-                    || liveEvents[0] || events[0]
+                    || liveEvents[0]
   const featuredDate = featured ? dateDetails(featured.date) : null
 
   return <div className="pp-scope">
@@ -119,18 +118,18 @@ export default function Events() {
       <meta property="og:description" content="Live events in Faisalabad — concerts, comedy, workshops, markets. Book via WhatsApp." />
     </Helmet>
     <style>{pulsePassEventsCss}</style>
-    <section className="pp-events-hero"><div className="container pp-hero-layout"><div className="pp-heading"><p><i /> Faisalabad live desk</p><h1>Find your next <em>live moment.</em></h1><span>Concerts, comedy, maker rooms, and city gatherings now in one clearer ticket desk.</span></div>
-      {featured && <Link to={`/events/${getEventSlug(featured)}`} className="pp-feature-card" state={featured.is_review_fixture ? { reviewEvent: featured } : undefined}>{featured.image_url ? <img src={featured.image_url} alt={featured.name} /> : <div className="pp-image-fallback" />}<div className="pp-feature-wash" /><span className="pp-feature-rule" /><span className="pp-feature-badge"><i /> Featured</span><div className="pp-feature-caption"><p>Featured this week</p><h2>{featured.name}</h2><span>&#9711; {featuredDate.day}{featuredDate.time && ` · ${featuredDate.time}`}</span><strong className="pp-feature-cta">Get Tickets →</strong></div></Link>}
+    <section className="pp-events-hero"><div className="container pp-hero-layout"><div className="pp-heading"><p><i /> Faisalabad live desk</p><h1>Find your next <em>live moment.</em></h1><span>Explore concerts, festivals and workshops across Faisalabad.</span></div>
+      {featured && <Link to={`/events/${getEventSlug(featured)}`} className="pp-feature-card" state={featured.is_review_fixture ? { reviewEvent: featured } : undefined}>{featured.image_url ? <img src={featured.image_url} alt={featured.name} /> : <div className="pp-image-fallback" />}<div className="pp-feature-wash" /><span className="pp-feature-rule" /><span className="pp-feature-badge"><i /> Featured</span><div className="pp-feature-caption"><p>Featured event</p><h2>{featured.name}</h2><span>&#9711; {featuredDate.day}{featuredDate.time && ` · ${featuredDate.time}`}</span><strong className="pp-feature-cta">Get Tickets →</strong></div></Link>}
     </div></section>
 
     <section className="container pp-events-shell"><div className="pp-events-rail"><span className="pp-rail-serial">FSD // EVENTS</span><div className="pp-rail-header"><div><p><i /> What&apos;s on</p><h2>Events</h2></div><span>Choose an event to view ticket options.</span></div>
 
       <div className="pp-tab-filter">
-        <button className={tab === 'live' ? 'is-active' : ''} onClick={() => setTab('live')}>
-          <i /> Live now
+        <button className={tab === 'live' ? 'is-active' : ''} onClick={() => (clear(),setTab('live'))}>
+          <i /> Upcoming
           {!loading && <span>{liveEvents.length}</span>}
         </button>
-        <button className={tab === 'past' ? 'is-active' : ''} onClick={() => setTab('past')}>
+        <button className={tab === 'past' ? 'is-active' : ''} onClick={() => (clear(),setTab('past'))}>
           Past events
           {!loading && <span>{pastEvents.length}</span>}
         </button>
@@ -149,12 +148,29 @@ export default function Events() {
         {search && <button className="pp-search-clear" onClick={() => setSearch('')}>✕</button>}
       </div>
 
-      {reviewMode && <p className="pp-review-mode">Review preview uses sample listings only.</p>}
+      <div className="ft-discover">
+        <label>Date · PKT<input type="date" value={filters.date} onChange={e=>update('date',e.target.value)}/></label>
+        <label>Category<select value={filters.type} onChange={e=>update('type',e.target.value)}><option value="">All categories</option>{names('event_type').map(t=><option key={t}>{t}</option>)}</select></label>
+        <label>Location<select value={filters.venue} onChange={e=>update('venue',e.target.value)}><option value="">All venues</option>{names('venue').map(t=><option key={t}>{t}</option>)}</select></label>
+        <label>Max ticket price<input type="number" inputMode="numeric" min="0" placeholder="Any PKR" value={filters.price} onChange={e=>update('price',e.target.value)}/></label>
+      </div>
+      <div className="ft-filter-results"><span aria-live="polite">{visibleEvents.length} events · Base prices before fees</span><button onClick={clear}>Clear filters</button></div>
+      <style>{`
+        .pp-scope .pp-image-fallback{background:radial-gradient(ellipse at 84% 5%,#07637b,transparent 65%),repeating-radial-gradient(circle at 100% 0%,#143853 0 1px,#081724 2px 18px)}
+        .ft-discover{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+        .ft-discover label{font-size:12px;color:#a7bdd3;display:grid;gap:7px;min-width:0}
+        .ft-discover input,.ft-discover select{background:#0b1728;border:1px solid #28425c;border-radius:10px;min-width:0;width:100%;height:45px;color:#eff8ff;padding:0 10px;color-scheme:dark;font-size:14px;text-overflow:ellipsis}
+        .ft-discover :focus-visible,.pp-search-input:focus-visible{outline:2px solid #58deed}
+        .ft-filter-results{display:flex;align-items:center;justify-content:space-between;margin:10px 0 20px;color:#a7bdd3;font-size:12px}
+        .ft-filter-results button{color:#65e9ff;background:none;border:0;cursor:pointer;padding:10px 0 10px 8px}
+        .pp-scope .pp-search-wrap{margin-bottom:16px}
+        @media(max-width:760px){.ft-discover{grid-template-columns:repeat(2,minmax(0,1fr))}.ft-discover input,.ft-discover select,.pp-scope .pp-search-input{font-size:16px}}
+      `}</style>
       {loading && <div className="pp-card-grid">{[0,1,2,3,4,5].map(i => <SkeletonCard key={i} />)}</div>}
       {error && <div className="pp-state pp-error">Could not load events: {error}</div>}
       {!loading && !error && visibleEvents.length === 0 && (
         <div className="pp-state">
-          {search ? `No events matching "${search}"` : tab === 'past' ? 'No past events to show.' : 'No upcoming events at the moment — check back soon.'}
+          {search ? `No events matching "${search}"` : tab === 'past' ? 'No past events to show.' : 'No upcoming events found. Try clearing the filters.'}
         </div>
       )}
       {!loading && !error && visibleEvents.length > 0 && <div className="pp-card-grid">{visibleEvents.map((event, index) => <EventTicketCard key={event.id} event={event} index={index} now={now} />)}</div>}

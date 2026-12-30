@@ -3,61 +3,23 @@ const supabase = require('./supabase');
 
 const ADMIN_SESSION_MS   = 12 * 60 * 60 * 1000; // 12 hours
 const SCANNER_SESSION_MS = 60 * 60 * 1000;      // 1 hour
-const MAX_LOGIN_FAILS    = 5;
-const LOCKOUT_MS         = 15 * 60 * 1000;      // 15 minutes
-
-// In-memory session & brute-force lockout stores
-const memorySessions = new Map();
-const loginFailures  = new Map(); // ip -> { count, lockedUntil }
+const digest = token => crypto.createHash('sha256').update(token).digest('hex');
 
 async function checkLoginLockout(ip) {
-  const mem = loginFailures.get(ip);
-  if (mem && mem.lockedUntil && mem.lockedUntil > Date.now()) {
-    return { locked: true, mins: Math.ceil((mem.lockedUntil - Date.now()) / 60000) };
-  }
-  try {
-    const { data } = await supabase
-      .from('rate_limits')
-      .select('hits, locked_until')
-      .eq('key', `login:${ip}`)
-      .maybeSingle();
-    if (data?.locked_until) {
-      const untilMs = new Date(data.locked_until).getTime();
-      if (untilMs > Date.now()) {
-        loginFailures.set(ip, { count: MAX_LOGIN_FAILS, lockedUntil: untilMs });
-        return { locked: true, mins: Math.ceil((untilMs - Date.now()) / 60000) };
-      }
-    }
-  } catch {}
-  if (mem && mem.lockedUntil && mem.lockedUntil <= Date.now()) {
-    loginFailures.delete(ip);
-  }
-  return { locked: false };
+  const {data,error} = await supabase.from('rate_limits').select('locked_until').eq('key','login:'+ip).maybeSingle();
+  if (error) throw error;
+  const mins = Math.ceil((Date.parse(data?.locked_until)-Date.now())/60000);
+  return { locked: mins > 0, mins };
 }
 
 async function recordLoginFailure(ip) {
-  const entry = loginFailures.get(ip) || { count: 0, lockedUntil: 0 };
-  entry.count += 1;
-  if (entry.count >= MAX_LOGIN_FAILS) {
-    entry.lockedUntil = Date.now() + LOCKOUT_MS;
-  }
-  loginFailures.set(ip, entry);
-  try {
-    await supabase.from('rate_limits').upsert({
-      key:          `login:${ip}`,
-      hits:         [entry.count],
-      locked_until: entry.lockedUntil ? new Date(entry.lockedUntil).toISOString() : null,
-      updated_at:   new Date().toISOString(),
-    }, { onConflict: 'key' });
-  } catch {}
-  return entry;
+  const {data,error} = await supabase.rpc('ft_failed_login',{p_key:'login:'+ip});
+  if (error) throw error;
+  return {count:data};
 }
 
 async function clearLoginFailures(ip) {
-  loginFailures.delete(ip);
-  try {
-    await supabase.from('rate_limits').delete().eq('key', `login:${ip}`);
-  } catch {}
+  await supabase.from('rate_limits').delete().eq('key','login:'+ip);
 }
 
 function parseCookie(cookieHeader = '', name = 'ft_admin_session') {
@@ -102,6 +64,7 @@ async function matchSecretKey(rawKey) {
         supabase.from('admin_access_keys').update({ last_used_at: new Date().toISOString() }).eq('id', dbKey.id)
       ).catch(() => {});
       return {
+        keyId: dbKey.id,
         role:         dbKey.role,
         adminAccount: dbKey.label,
         neverExpires: Boolean(dbKey.never_expires && dbKey.role === 'admin'),
@@ -113,11 +76,32 @@ async function matchSecretKey(rawKey) {
   return null;
 }
 
-async function createSession(rawKey) {
+// A configured map requires every admin identity to have its own enrolled seed.
+async function verifyAdminCode(identity,code) {
+  if (typeof code!=='string' || !/^[0-9]{6}$/.test(code)) return false;
+  try {
+    const {TOTP,Secret}=require('otpauth');
+    const seeds=JSON.parse(process.env.ADMIN_TOTP_SECRETS);
+    if (!Object.hasOwn(seeds,identity)) return false;
+    const secret=Secret.fromBase32(seeds[identity]);
+    if (secret.bytes.length<20) return false;
+    const timestamp=Date.now();
+    const delta=new TOTP({secret,period:30,digits:6,algorithm:'SHA1'}).validate({token:code,timestamp,window:1});
+    if(delta===null) return false;
+    // The unique rate_limits primary key consumes a time step once across instances.
+    const key='totp:'+identity+':'+(Math.floor(timestamp/30000)+delta);
+    const {error}=await supabase.from('rate_limits').insert({key,hits:[],updated_at:new Date().toISOString()});
+    return !error;
+  } catch { return false; }
+}
+
+async function createSession(rawKey,code) {
   const matched = await matchSecretKey(rawKey);
   if (!matched) return null;
 
-  const PERSISTENT_ADMIN_MS = 3650 * 24 * 60 * 60 * 1000; // ~10 years (no timer)
+  const requireCode=matched.role==='admin' && Boolean(process.env.ADMIN_TOTP_SECRETS);
+  if (requireCode && !await verifyAdminCode(matched.keyId || matched.adminAccount,code)) return null;
+  const PERSISTENT_ADMIN_MS = 30 * 24 * 60 * 60 * 1000; // trusted device
   const ttlMs     = matched.role === 'scanner'
     ? SCANNER_SESSION_MS
     : (matched.neverExpires ? PERSISTENT_ADMIN_MS : ADMIN_SESSION_MS);
@@ -125,19 +109,18 @@ async function createSession(rawKey) {
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
 
   const record = {
-    token,
+    token: digest(token),
+    mfa_verified:requireCode,
+    session_id: crypto.randomUUID(),
+    key_id: matched.keyId || null,
     role:          matched.role,
     admin_account: matched.adminAccount,
     expires_at:    expiresAt,
     revoked:       false,
   };
 
-  memorySessions.set(token, record);
-  try {
-    await supabase.from('admin_sessions').insert(record);
-  } catch {
-    // Graceful fallback to memorySessions if migration not yet applied
-  }
+  const {error} = await supabase.from('admin_sessions').insert(record);
+  if (error) throw error;
 
   return {
     token,
@@ -150,44 +133,21 @@ async function createSession(rawKey) {
 
 async function lookupSession(token) {
   if (!token) return null;
-  let sess = memorySessions.get(token);
-
-  if (!sess) {
-    try {
-      const { data } = await supabase
-        .from('admin_sessions')
-        .select('*')
-        .eq('token', token)
-        .maybeSingle();
-      if (data) {
-        sess = data;
-        memorySessions.set(token, data);
-      }
-    } catch {
-      // Ignore if table not present
-    }
-  }
-
-  if (!sess || sess.revoked) return null;
-  if (new Date(sess.expires_at).getTime() <= Date.now()) {
-    memorySessions.delete(token);
-    return null;
+  const {data:sess,error} = await supabase.from('admin_sessions').select('*').eq('token',digest(token)).maybeSingle();
+  if (error || !sess || sess.revoked || !(Date.parse(sess.expires_at)>Date.now())) return null;
+  if(sess.role==='admin' && process.env.ADMIN_TOTP_SECRETS && !sess.mfa_verified) return null;
+  if (sess.key_id) {
+    const {data:key} = await supabase.from('admin_access_keys').select('role,event_id').eq('id',sess.key_id).eq('is_active',true).maybeSingle();
+    if (!key || key.role !== sess.role) return null;
+    if(sess.role==='scanner') sess.eventId=key.event_id||null;
   }
   return sess;
 }
 
 async function revokeSession(token) {
   if (!token) return;
-  const existing = memorySessions.get(token);
-  if (existing) {
-    existing.revoked = true;
-    memorySessions.delete(token);
-  }
-  try {
-    await supabase.from('admin_sessions').update({ revoked: true }).eq('token', token);
-  } catch {
-    // Ignore
-  }
+  const {error} = await supabase.from('admin_sessions').update({revoked:true}).eq('token',digest(token));
+  if (error) throw error;
 }
 
 function extractToken(req) {
@@ -206,6 +166,8 @@ const adminAuth = async (req, res, next) => {
     if (token) {
       const sess = await lookupSession(token);
       if (sess) {
+        req.eventScope=sess.eventId || (sess.role==='scanner' && process.env.SCANNER_EVENT_ID) || null;
+        req.sessionId = sess.session_id;
         req.role         = sess.role;
         req.adminAccount = sess.admin_account;
         req.sessionToken = token;
@@ -214,31 +176,20 @@ const adminAuth = async (req, res, next) => {
       }
     }
 
-    // Fallback: x-admin-key can be an opaque session token OR a direct secret key (rate-limited)
+    // Fallback: x-admin-key can be an opaque session token
     const headerKey = req.headers['x-admin-key'];
     if (headerKey) {
       const sess = await lookupSession(headerKey);
       if (sess) {
+        req.eventScope=sess.eventId || (sess.role==='scanner' && process.env.SCANNER_EVENT_ID) || null;
+        req.sessionId = sess.session_id;
         req.role         = sess.role;
         req.adminAccount = sess.admin_account;
         req.sessionToken = headerKey;
         req.sessionExpiresAt = sess.expires_at;
         return next();
       }
-      const { getClientIp } = require('./rateLimit');
-      const ip = getClientIp(req);
-      const lock = await checkLoginLockout(ip);
-      if (lock.locked) {
-        return res.status(429).json({ error: `Too many failed attempts. Try again in ${lock.mins} minute(s).` });
-      }
-      const matched = await matchSecretKey(headerKey);
-      if (matched) {
-        await clearLoginFailures(ip);
-        req.role         = matched.role;
-        req.adminAccount = matched.adminAccount;
-        return next();
-      }
-      await recordLoginFailure(ip);
+
     }
 
     return res.status(401).json({ error: 'Unauthorized' });

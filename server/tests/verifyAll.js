@@ -1,5 +1,8 @@
 process.env.TEST_MODE = 'true';
 process.env.MAIL_CAPTURE = 'true';
+process.env.ADMIN_TOTP_SECRETS='';
+process.env.ORDER_ALERT_EMAIL = 'staff@example.com';
+process.env.ADMIN_URL='https://staff.example.com';
 process.env.NODE_ENV = 'production'; // prevent app.listen in index.js
 process.env.ADMIN_SECRET_KEY = 'test-admin-secret';
 process.env.SCANNER_SECRET_KEY = 'test-scanner-secret';
@@ -11,8 +14,7 @@ const app = require('../index');
 const supabase = require('../lib/supabase');
 const { getCapturedEmails, clearCapturedEmails } = require('../services/emailService');
 
-const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
-const JPG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+let PNG_BYTES,JPG_BYTES;
 const FAKE_BYTES = Buffer.from('not-a-real-image-file');
 
 async function req(baseUrl, path, { method = 'GET', headers = {}, body } = {}) {
@@ -93,6 +95,9 @@ async function run() {
         },
       ],
     });
+    const image=require('sharp')({create:{width:12,height:12,channels:3,background:'#123456'}});
+    PNG_BYTES=await image.png().toBuffer();
+    JPG_BYTES=await image.jpeg().toBuffer();
     clearCapturedEmails();
 
     // 1. Login & revocable sessions + scanner permissions
@@ -109,7 +114,7 @@ async function run() {
     const scanForbiddenPurchases = await req(baseUrl, '/admin/purchases', { headers: scanAuth });
     assert.strictEqual(scanForbiddenPurchases.status, 403);
     const scanAllowedBilling = await req(baseUrl, '/admin/on-spot-billing', { headers: scanAuth });
-    assert.strictEqual(scanAllowedBilling.status, 200);
+    assert.strictEqual(scanAllowedBilling.status, 404);
     const unauthVerify = await req(baseUrl, '/tickets/verify/qr-pt-1', { method: 'POST' });
     assert.strictEqual(unauthVerify.status, 401);
     pass('Server sessions, scanner role restrictions, and gate verify auth');
@@ -120,7 +125,15 @@ async function run() {
     pass('Direct transfer disabled publicly until fully configured');
 
     // 3. Legacy WhatsApp pending order verification
-    const waVerify = await req(baseUrl, '/admin/purchases/wa-old-1/verify-whatsapp', { method: 'PATCH', headers: adminAuth });
+    const staffMail=()=>getCapturedEmails().filter(m=>m.to==='staff@example.com');
+    assert.equal((await req(baseUrl,'/admin/me',{headers:{...adminAuth,Origin:'https://faisalabadtimes.co'}})).status,403);
+    assert.equal((await req(baseUrl,'/admin/me',{headers:{...adminAuth,Origin:'https://staff.example.com'}})).status,200);
+    assert.equal((await req(baseUrl,'/admin/purchases/wa-old-1/verify-whatsapp',{method:'PATCH',headers:adminAuth})).status,400);
+    const waBody=new FormData();
+    waBody.append('transactionRef','WA-1234');
+    waBody.append('bankChecked','true');
+    waBody.append('screenshot',new Blob([await require('sharp')(PNG_BYTES).negate().png().toBuffer()],{type:'image/png'}),'proof.png');
+    const waVerify = await req(baseUrl, '/admin/purchases/wa-old-1/verify-whatsapp', { method: 'PATCH', headers: adminAuth,body:waBody });
     assert.strictEqual(waVerify.status, 200);
     assert.strictEqual(waVerify.data.tickets.length, 1);
     pass('Legacy whatsapp_pending order verified via verify-whatsapp');
@@ -152,16 +165,26 @@ async function run() {
       method: 'POST',
       body: { orderRef: resv.data.transferRef, email: 'wrong@example.com' },
     });
-    assert.strictEqual(badLookup.status, 404);
+    assert.strictEqual(badLookup.status, 200);
     const goodLookup = await req(baseUrl, '/payments/order/lookup', {
       method: 'POST',
       body: { orderRef: resv.data.transferRef, email: 'ali@example.com' },
     });
     assert.strictEqual(goodLookup.status, 200);
-    assert.strictEqual(goodLookup.data.accessToken, resv.data.accessToken);
+    assert.deepStrictEqual(goodLookup.data,badLookup.data);
+    assert.ok(!goodLookup.data.accessToken);
+    assert.ok(getCapturedEmails().some(m=>m.to==='ali@example.com' && m.text?.includes(resv.data.accessToken)));
+    const path = '/payments/order/'+resv.data.purchaseId;
+    assert.strictEqual((await req(baseUrl,path+'?email=ali@example.com')).status,403);
+    assert.strictEqual((await req(baseUrl,path,{headers:{Authorization:'Bearer '+resv.data.accessToken}})).status,200);
     pass('Private order tracking requires token or verified email');
 
     // 6. Invalid upload rejected (fake file bytes)
+    assert.equal(staffMail().length,0);
+    const empty=new FormData();
+    empty.append('accessToken',resv.data.accessToken);
+    empty.append('transactionRef','missing');
+    assert.equal((await req(baseUrl,'/payments/direct-transfer/'+resv.data.purchaseId+'/proof',{method:'POST',body:empty})).status,400);
     const badFd = new FormData();
     badFd.append('accessToken', resv.data.accessToken);
     badFd.append('transactionRef', 'TX-1001');
@@ -179,6 +202,13 @@ async function run() {
     assert.strictEqual(up1.status, 200);
     assert.strictEqual(up1.data.status, 'under_review');
 
+    const repeat=await req(baseUrl,'/payments/direct-transfer/'+resv.data.purchaseId+'/proof',{method:'POST',body:fd1});
+    assert.equal(repeat.status,409);
+    assert.equal(staffMail().length,1);
+    assert.ok(staffMail()[0].text.includes(resv.data.transferRef));
+    assert.ok(!staffMail()[0].text.includes(resv.data.accessToken));
+    assert.ok(!staffMail()[0].text.includes('ali@example.com'));
+    assert.equal(staffMail()[0].attachmentCount,0);
     const corr = await req(baseUrl, `/admin/purchases/${resv.data.purchaseId}/review`, {
       method: 'POST',
       headers: adminAuth,
@@ -191,10 +221,19 @@ async function run() {
     fd2.append('accessToken', resv.data.accessToken);
     fd2.append('transactionRef', 'TX-1001-FIXED');
     fd2.append('screenshot', new Blob([JPG_BYTES], { type: 'image/jpeg' }), 'proof2.jpg');
+    process.env.SIMULATE_EMAIL_FAIL='true';
     const up2 = await req(baseUrl, `/payments/direct-transfer/${resv.data.purchaseId}/proof`, { method: 'POST', body: fd2 });
     assert.strictEqual(up2.status, 200);
     assert.strictEqual(up2.data.status, 'under_review');
 
+    process.env.SIMULATE_EMAIL_FAIL='false';
+    const retryPath='/admin/purchases/'+resv.data.purchaseId+'/retry-alert';
+    assert.equal((await req(baseUrl,retryPath,{method:'POST',headers:scanAuth})).status,403);
+    assert.equal((await req(baseUrl,retryPath,{method:'POST',headers:adminAuth})).status,200);
+    assert.equal((await req(baseUrl,retryPath,{method:'POST',headers:adminAuth})).status,409);
+    assert.equal(staffMail().length,2);
+    assert.equal((await req(baseUrl,'/admin/purchases/'+resv.data.purchaseId+'/review',{method:'POST',headers:adminAuth,body:{action:'approve'}})).status,409);
+    pass('Required proof, alert privacy, retry permissions and bank confirmation');
     // Admin-only proof fetch
     const proofFetch = await req(baseUrl, `/admin/purchases/${resv.data.purchaseId}/proof`, { headers: adminAuth });
     assert.strictEqual(proofFetch.status, 200);
@@ -202,8 +241,8 @@ async function run() {
 
     // 8. Two simultaneous approvals -> only 1 succeeds, 1 gets 409, 2 tickets minted total
     const [appA, appB] = await Promise.all([
-      req(baseUrl, `/admin/purchases/${resv.data.purchaseId}/review`, { method: 'POST', headers: adminAuth, body: { action: 'approve' } }),
-      req(baseUrl, `/admin/purchases/${resv.data.purchaseId}/review`, { method: 'POST', headers: adminAuth, body: { action: 'approve' } }),
+      req(baseUrl, `/admin/purchases/${resv.data.purchaseId}/review`, { method: 'POST', headers: adminAuth, body: { action: 'approve',bankChecked:true } }),
+      req(baseUrl, `/admin/purchases/${resv.data.purchaseId}/review`, { method: 'POST', headers: adminAuth, body: { action: 'approve',bankChecked:true } }),
     ]);
     const statuses = [appA.status, appB.status].sort();
     assert.deepStrictEqual(statuses, [200, 409]);
@@ -211,6 +250,40 @@ async function run() {
     assert.strictEqual(mintedForResv.length, 2);
     assert.deepStrictEqual(mintedForResv.map((t) => t.buyer_name), ['Ali Raza', 'Sara Khan']);
     pass('Concurrent approvals: atomic single issuance with attendee names');
+
+    const link=await req(baseUrl,'/my-tickets/link',{method:'POST',body:{email:'ali@example.com'}});
+    assert.equal(link.status,200);
+    const mail=getCapturedEmails().find(m=>m.subject.includes('My tickets'));
+    const owner={Authorization:'Bearer '+mail.text.split('#access=')[1]};
+    const list=await req(baseUrl,'/my-tickets',{headers:owner});
+    assert.equal(list.data[0].available,2);
+    assert.ok(!list.data[0].access_token);
+    const file=await req(baseUrl,'/my-tickets/'+resv.data.purchaseId+'/pdf',{headers:owner});
+    assert.equal(file.status,200);
+    assert.equal(Buffer.from(file.data).toString('ascii',0,4),'%PDF');
+    assert.equal((await req(baseUrl,'/my-tickets/wa-old-1/pdf',{headers:owner})).status,404);
+    {
+    const demo=mintedForResv[0];
+    const path='/my-tickets/'+resv.data.purchaseId+'/live/'+demo.id;
+    const rotate=()=>req(baseUrl,path,{method:'POST',headers:owner,body:{}});
+    assert.equal((await rotate()).status,409);
+    demo.dynamic_qr=true;
+    assert.equal((await req(baseUrl,path,{method:'POST',body:{}})).status,401);
+    const qr=await rotate();
+    assert.match(qr.data.image,/^data:image\/png;base64,/);
+    const current=()=>supabase._db.tickets.find(t=>t.id===demo.id);
+    const initial=current().live_qr_hash;
+    assert.ok(initial && qr.data.ttl<=30000);
+    assert.equal((await rotate()).status,200);
+    assert.notEqual(initial,current().live_qr_hash);
+    current().scanned=true;
+    assert.equal((await rotate()).status,409);
+    current().scanned=false;current().dynamic_qr=false;
+    pass('Live ticket authentication, rotation and scan state');
+    }
+    await req(baseUrl,'/my-tickets',{method:'DELETE',headers:owner});
+    assert.equal((await req(baseUrl,'/my-tickets',{headers:owner})).status,401);
+    pass('Email-scoped ticket history, PDF ownership and link revocation');
 
     // 9. Duplicate transaction reference blocked on second order
     const resvDup = await req(baseUrl, '/payments/direct-transfer/reserve', {
@@ -229,10 +302,16 @@ async function run() {
     fdDup.append('transactionRef', 'tx-1001-fixed'); // same ref case-insensitive
     fdDup.append('screenshot', new Blob([JPG_BYTES], { type: 'image/jpeg' }), 'dup.jpg');
     await req(baseUrl, `/payments/direct-transfer/${resvDup.data.purchaseId}/proof`, { method: 'POST', body: fdDup });
+    const dupRow=supabase._db.purchases.find(p=>p.id===resvDup.data.purchaseId);
+    dupRow.transaction_ref='DIFFERENT-REF';
+    const duplicateImage=await req(baseUrl,'/admin/purchases/'+dupRow.id+'/review',{method:'POST',headers:adminAuth,body:{action:'approve',bankChecked:true}});
+    assert.equal(duplicateImage.status,409);
+    dupRow.transaction_ref='tx-1001-fixed';
+    pass('Duplicate screenshot blocked under a different reference');
     const dupApp = await req(baseUrl, `/admin/purchases/${resvDup.data.purchaseId}/review`, {
       method: 'POST',
       headers: adminAuth,
-      body: { action: 'approve' },
+      body: { action: 'approve',bankChecked:true },
     });
     assert.strictEqual(dupApp.status, 409);
     pass('Duplicate transaction reference blocked on approval');
@@ -250,14 +329,14 @@ async function run() {
           ticketNames: ['Online Last'],
         },
       }),
-      req(baseUrl, '/admin/on-spot-billing', {
+      req(baseUrl, '/admin/purchases/manual', {
         method: 'POST',
-        headers: scanAuth,
+        headers: adminAuth,
         body: {
           eventId: evId,
           categoryId: catLastSeatId,
           quantity: 1,
-          deliveryType: 'eticket',
+
           buyerName: 'POS Last',
           buyerEmail: 'pos@example.com',
           sendEmail: false,
@@ -266,7 +345,7 @@ async function run() {
     ]);
     const contentionStatuses = [onlineWin.status, posWin.status].sort();
     assert.deepStrictEqual(contentionStatuses, [201, 400]);
-    pass('Final seat contention across online and POS prevents overselling');
+    pass('Final seat contention across online and manual sale prevents overselling');
 
     // 11. Failed email retry with same tickets
     const resvMail = await req(baseUrl, '/payments/direct-transfer/reserve', {
@@ -283,14 +362,14 @@ async function run() {
     const fdMail = new FormData();
     fdMail.append('accessToken', resvMail.data.accessToken);
     fdMail.append('transactionRef', 'TX-MAIL-RETRY');
-    fdMail.append('screenshot', new Blob([PNG_BYTES], { type: 'image/png' }), 'mail.png');
+    fdMail.append('screenshot', new Blob([await require('sharp')(PNG_BYTES).grayscale().png().toBuffer()], { type: 'image/png' }), 'mail.png');
     await req(baseUrl, `/payments/direct-transfer/${resvMail.data.purchaseId}/proof`, { method: 'POST', body: fdMail });
 
     process.env.SIMULATE_EMAIL_FAIL = 'true';
     const appFailMail = await req(baseUrl, `/admin/purchases/${resvMail.data.purchaseId}/review`, {
       method: 'POST',
       headers: adminAuth,
-      body: { action: 'approve' },
+      body: { action: 'approve',bankChecked:true },
     });
     assert.strictEqual(appFailMail.status, 200);
     assert.strictEqual(appFailMail.data.email_status, 'failed');
@@ -527,6 +606,7 @@ async function run() {
     });
     assert.ok(voidSaleRes.status === 200 || voidSaleRes.status === 201);
     const { data: catBeforeVoid } = await supabase.from('seat_categories').select('sold_seats').eq('id', catId).single();
+    assert.equal(voidSaleRes.data.total_amount,2000);
     const voidTicketId = voidSaleRes.data.tickets[0].id;
     const voidRes = await req(baseUrl, `/admin/tickets/${voidTicketId}/void`, {
       method: 'PATCH',
@@ -617,7 +697,7 @@ async function run() {
       method: 'DELETE',
       headers: freshScanAuth,
     });
-    assert.strictEqual(scannerDelRes.status, 403);
+    assert.strictEqual(scannerDelRes.status, 404);
     pass('Whole-batch PR tag, distributor tracking, event-locked scanner, CSV report & scanner delete restriction');
 
     // 20. Access Keys (persistent admin key vs 1h scanner key), HMAC Event Passes & Audit Logs
@@ -669,6 +749,11 @@ async function run() {
       headers: adminAuth,
     });
     assert.strictEqual(revRes.status, 200);
+    const blocked = await req(baseUrl,'/admin/keys',{headers:{Authorization:'Bearer '+admKeyLogin.data.sessionToken}});
+    assert.strictEqual(blocked.status,401);
+    const sessions = await req(baseUrl,'/admin/sessions',{headers:adminAuth});
+    assert.ok(sessions.data.some(s=>s.current));
+    assert.ok(sessions.data.every(s=>!s.token));
     const revokedLogin = await req(baseUrl, '/admin/login', {
       method: 'POST',
       headers: { 'x-forwarded-for': '10.0.0.102' },
@@ -676,9 +761,85 @@ async function run() {
     });
     assert.strictEqual(revokedLogin.status, 401);
 
+    assert.equal((await req(baseUrl,'/jobs/daily')).status,401);
+    const passWrong=await req(baseUrl,'/tickets/verify',{method:'POST',headers:adminAuth,body:{qrCode:signedPassQr,eventId:'wrong-event'}});
+    assert.equal(passWrong.data.valid,false);
+    assert.equal(passWrong.data.wrongEvent,true);
+    const sessionsOther=sessions.data.find(s=>!s.current);
+    assert.ok(sessionsOther);
+    assert.equal((await req(baseUrl,'/admin/sessions/'+sessionsOther.session_id+'/revoke',{method:'PATCH',headers:adminAuth})).status,200);
+    assert.equal((await req(baseUrl,'/admin/on-spot-billing',{method:'POST',headers:adminAuth})).status,404);
+    const pub=await req(baseUrl,'/events/'+evId);
+    assert.equal(pub.status,200);
+    assert.equal(pub.data.direct_transfer_account_number,null);
+    const waCount=staffMail().length;
+    const waOrder=await req(baseUrl,'/payments/create-whatsapp-order',{method:'POST',body:{eventId:evId,categoryId:catId,quantity:1,buyerName:'Example',buyerEmail:'example@example.com',ticketNames:['Example']}});
+    assert.equal(waOrder.status,200);
+    assert.equal(staffMail().length,waCount+1);
+    assert.ok(staffMail().at(-1).subject.includes('WhatsApp'));
+    pass('Retired billing routes, public account privacy and WhatsApp admin email');
+    const gateKey=await req(baseUrl,'/admin/keys',{method:'POST',headers:adminAuth,body:{role:'scanner',label:'Gate B',eventId:evId}});
+    assert.equal(gateKey.status,201);
+    const gateLogin=await req(baseUrl,'/admin/login',{method:'POST',headers:{'x-forwarded-for':'10.1.1.13'},body:{key:gateKey.data.plainKey}});
+    const gate={Authorization:'Bearer '+gateLogin.data.sessionToken};
+    assert.equal((await req(baseUrl,'/admin/events',{headers:gate})).data.length,1);
+    assert.equal((await req(baseUrl,'/tickets/verify',{method:'POST',headers:gate,body:{qrCode:'example',eventId:'different'}})).status,403);
+    assert.equal((await req(baseUrl,'/admin/collections',{method:'POST',headers:gate,body:{}})).status,403);
+    assert.equal((await req(baseUrl,'/admin/closing.pdf',{headers:adminAuth})).status,200);
+    pass('Event-specific scanner enforced and financial reports restricted');
+    const report=await req(baseUrl,'/admin/dashboard',{headers:adminAuth});
+    assert.equal(report.status,200);
+    assert.ok(report.data.closing.length>0);
+    assert.equal(report.data.closing.reduce((sum,r)=>sum+r.net,0),report.data.netRevenue);
     const auditRes = await req(baseUrl, '/admin/audit-logs', { headers: adminAuth });
     assert.strictEqual(auditRes.status, 200);
     assert.ok(Array.isArray(auditRes.data) && auditRes.data.length > 0);
+    const demo=require('../services/finance').summarize(
+      [{id:'demo',name:'Ledger check'}],
+      [{id:'one',event_id:'demo',status:'completed',total_amount:600,quantity:2},
+       {id:'old',event_id:'demo',status:'completed',added_by:'onspot_physical',total_amount:800},
+       {id:'hold',event_id:'demo',status:'awaiting_transfer',total_amount:700}],
+      [{purchase_id:'one',voided:true},{purchase_id:'one',scanned:true}],
+      [{event_id:'demo',batch_id:1,status:'active',assigned_to:'Campus',activation_price:300,scanned:true},
+       {event_id:'demo',batch_id:2,status:'active',activation_price:500},
+       {event_id:'demo',batch_id:1,status:'void',activation_price:600}],
+      [{id:1,batch_tag:'paid',assigned_to:'Central'},{id:2,batch_tag:'pr'}],[],
+      [{event_id:'demo',seller:'Campus',amount:180}]);
+    assert.equal(demo.netRevenue,300);
+    assert.equal(demo.archive[0].net,800);
+    assert.equal(demo.physicalTickets.balance,120);
+    assert.equal(demo.physicalTickets.active,2);
+    assert.equal(demo.distributors[0].seller,'Campus');
+    assert.equal(demo.scannedTickets,1);
+    pass('Separate electronic sales, distributor collections and historical invoices');
+    const collection=async(amount,reference)=>req(baseUrl,'/admin/collections',{method:'POST',headers:adminAuth,body:{eventId:evId,seller:'Kavo',amount,reference}});
+    assert.equal((await collection(400,'TEST-1')).status,201);
+    assert.equal((await collection(400,'TEST-1')).status,409);
+    assert.equal((await collection(-500,'REV-1')).status,409);
+    assert.equal((await collection(-400,'REV-2')).status,201);
+    pass('Distributor ledger rejects duplicate receipts and excessive reversals');
+    const expiredProof=supabase._db.purchases.find(p=>p.id===resv.data.purchaseId);
+    const originalPath=expiredProof.proof_storage_path;
+    const cleanup=require('../services/retention').cleanup;
+    process.env.PROOF_RETENTION_DAYS='30';
+    await cleanup();
+    assert.equal(expiredProof.proof_storage_path,originalPath);
+    await cleanup(Date.now()+90*86400000);
+    assert.equal(supabase._db.purchases.find(p=>p.id===expiredProof.id).proof_storage_path,null);
+    assert.ok(supabase._db.purchases.find(p=>p.id===resvDup.data.purchaseId).proof_storage_path);
+    pass('Retention protects pending proofs and removes eligible completed images');
+    const {Secret,TOTP}=require('otpauth');
+    const secret=new Secret({size:20});
+    process.env.ADMIN_TOTP_SECRETS=JSON.stringify({admin:secret.base32});
+    const loginWithCode=code=>req(baseUrl,'/admin/login',{method:'POST',headers:{'x-forwarded-for':'10.0.0.152'},body:{key:process.env.ADMIN_SECRET_KEY,code}});
+    assert.equal((await req(baseUrl,'/admin/me',{headers:adminAuth})).status,401);
+    assert.equal((await loginWithCode('')).status,401);
+    const code=new TOTP({secret}).generate();
+    const verified=await loginWithCode(code);
+    assert.equal(verified.status,200);
+    assert.equal((await loginWithCode(code)).status,401);
+    assert.equal((await req(baseUrl,'/admin/me',{headers:{Authorization:'Bearer '+verified.data.sessionToken}})).status,200);
+    pass('Admin authenticator enforcement, session upgrade and one-time code replay prevention');
     pass('Named persistent Access Keys, revocation, HMAC-signed Event Passes & unified Audit Log');
 
     console.log(`\n🎉 ALL ${results.length} VERIFICATION SUITES PASSED!`);

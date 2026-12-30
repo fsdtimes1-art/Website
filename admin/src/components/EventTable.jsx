@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom'
+import { downloadEventSnapshot } from '../lib/api'
 
-export default function EventTable({ events, onToggle, onDelete, onDuplicate, duplicatingId, loading }) {
+export default function EventTable({ events, onToggle, onDelete, onDuplicate, onSendRecap, onPromote, duplicatingId, loading }) {
 
   if (loading) return (
     <div style={{ display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
@@ -47,6 +48,8 @@ export default function EventTable({ events, onToggle, onDelete, onDuplicate, du
               onToggle={onToggle}
               onDelete={onDelete}
               onDuplicate={onDuplicate}
+              onSendRecap={onSendRecap}
+              onPromote={onPromote}
               duplicating={duplicatingId === event.id}
             />
           ))}
@@ -56,7 +59,7 @@ export default function EventTable({ events, onToggle, onDelete, onDuplicate, du
   )
 }
 
-function EventRow({ event, onToggle, onDelete, onDuplicate, duplicating }) {
+function EventRow({ event, onToggle, onDelete, onDuplicate, onSendRecap, onPromote, duplicating }) {
   const cats        = event.seat_categories || []
   const totalSeats  = cats.reduce((s, c) => s + c.total_seats, 0)
   const soldSeats   = cats.reduce((s, c) => s + c.sold_seats,  0)
@@ -278,6 +281,92 @@ function EventRow({ event, onToggle, onDelete, onDuplicate, duplicating }) {
           >
             ✏️ Edit
           </Link>
+
+          <button
+            onClick={() => onSendRecap && onSendRecap(event)}
+            title="Send Thank You & Next-Event Teaser email to attendees"
+            style={{
+              display:      'inline-flex',
+              alignItems:   'center',
+              background:   'transparent',
+              border:       '1px solid rgba(34,197,94,0.25)',
+              color:        '#86efac',
+              fontSize:     '11px',
+              padding:      '6px 9px',
+              borderRadius: '4px',
+              cursor:       'pointer',
+              whiteSpace:   'nowrap',
+            }}
+          >
+            📧 Recap
+          </button>
+
+          {event.is_active && (
+            <button
+              onClick={() => onPromote && onPromote(event)}
+              title="Promote this event to past buyers of other events"
+              style={{
+                display:      'inline-flex',
+                alignItems:   'center',
+                background:   'transparent',
+                border:       '1px solid rgba(245,158,11,0.35)',
+                color:        'var(--gold)',
+                fontSize:     '11px',
+                padding:      '6px 9px',
+                borderRadius: '4px',
+                cursor:       'pointer',
+                whiteSpace:   'nowrap',
+              }}
+            >
+              📣 Promote
+            </button>
+          )}
+
+          <button
+            onClick={() => {
+              const ref = window.prompt('Enter promoter / channel name (e.g. instagram, ali, campus):', 'instagram')
+              if (!ref || !ref.trim()) return
+              const cleanRef = ref.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '')
+              const slug = event.slug || String(event.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || event.id
+              const link = `https://www.faisalabadtimes.co/events/${slug}?ref=${encodeURIComponent(cleanRef)}`
+              navigator.clipboard?.writeText(link).catch(() => {})
+              window.alert(`Copied promoter tracking link:\n${link}`)
+            }}
+            title="Generate & copy UTM/Promoter tracking link"
+            style={{
+              display:      'inline-flex',
+              alignItems:   'center',
+              background:   'transparent',
+              border:       '1px solid rgba(255,255,255,0.16)',
+              color:        'var(--gray-light)',
+              fontSize:     '11px',
+              padding:      '6px 9px',
+              borderRadius: '4px',
+              cursor:       'pointer',
+              whiteSpace:   'nowrap',
+            }}
+          >
+            🔗 Link
+          </button>
+
+          <button
+            onClick={() => downloadEventSnapshot(event.id, event.slug || 'event').catch(e => window.alert(e.message))}
+            title="Download full event JSON backup (orders, tickets, collections)"
+            style={{
+              display:      'inline-flex',
+              alignItems:   'center',
+              background:   'transparent',
+              border:       '1px solid rgba(255,255,255,0.16)',
+              color:        'var(--gray-light)',
+              fontSize:     '11px',
+              padding:      '6px 9px',
+              borderRadius: '4px',
+              cursor:       'pointer',
+              whiteSpace:   'nowrap',
+            }}
+          >
+            💾 Backup
+          </button>
 
           {/* Duplicate */}
           <button

@@ -6,7 +6,7 @@
 // the session report as CSV at the end.
 
 import { useEffect, useRef, useState } from 'react'
-import { verifyTicket, getAdminEvents, getScannedReport } from '../lib/api'
+import { verifyTicket, getAdminEvents, getScannedReport, getGateCount, gateSearchTickets } from '../lib/api'
 
 // ── Helpers ────────────────────────────────────────────────────
 const SESSION_KEY = 'ft_scan_session'
@@ -25,13 +25,27 @@ function getAudioCtx() {
   return sharedAudioCtx
 }
 
-function playScanSound(isValid) {
+function playScanSound(isValid, isVipOrPass = false) {
   try {
     const ctx = getAudioCtx()
     if (!ctx) return
     const now = ctx.currentTime
 
-    if (isValid) {
+    if (isValid && isVipOrPass) {
+      // Distinct 3-note gold chime for VIP / Table / Event Pass
+      ;[1046.5, 1318.5, 1568].forEach((freq, idx) => {
+        const osc = ctx.createOscillator()
+        const gain = ctx.createGain()
+        osc.type = 'triangle'
+        osc.frequency.setValueAtTime(freq, now + idx * 0.07)
+        gain.gain.setValueAtTime(0.26, now + idx * 0.07)
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.07 + 0.22)
+        osc.connect(gain)
+        gain.connect(ctx.destination)
+        osc.start(now + idx * 0.07)
+        osc.stop(now + idx * 0.07 + 0.23)
+      })
+    } else if (isValid) {
       // Pleasant ascending two-tone chime
       const osc1 = ctx.createOscillator()
       const gain1 = ctx.createGain()
@@ -76,8 +90,9 @@ function saveSession(s) {
 }
 
 function exportSessionCSV(session) {
-  const headers = ['Type', 'Ticket Tag', 'Distributor', 'Seat / Serial', 'Buyer Name', 'Category', 'Valid', 'Scanned At']
+  const headers = ['Gate', 'Type', 'Ticket Tag', 'Distributor', 'Seat / Serial', 'Buyer Name', 'Category', 'Valid', 'Scanned At']
   const rows = session.scans.map(s => [
+    s.gateName    || 'Main Gate',
     s.ticketType === 'physical' ? 'Physical' : (s.ticketType === 'event_pass' ? 'Event Pass' : 'E-Ticket'),
     (s.batchTag || 'paid').toUpperCase(),
     s.assignedTo  || '—',
@@ -209,7 +224,7 @@ function SessionLog({ session }) {
 
       {/* Two-column log */}
       {session.scans.length > 0 && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
+        <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
           {/* E-Tickets */}
           <div>
             <p style={{ color: 'var(--gold)', fontSize: '10px', fontWeight: '700', letterSpacing: '1.5px', textTransform: 'uppercase', marginBottom: '8px' }}>
@@ -324,21 +339,52 @@ export default function ScanTicket() {
   const [syncingQueue,    setSyncingQueue]    = useState(false)
   const [lockedEventId,   setLockedEventId]   = useState('')
   const lockedEventIdRef  = useRef('')
+  const [gateTotalScans,  setGateTotalScans]  = useState(null)
+  const [gateCatStats,    setGateCatStats]    = useState([])
+  const [gateName,        setGateName]        = useState(() => localStorage.getItem('ft_gate_name') || 'Main Gate')
+  const gateNameRef       = useRef(gateName)
+  const [gateSearchQ,     setGateSearchQ]     = useState('')
+  const [gateSearchRes,   setGateSearchRes]   = useState([])
+  const [gateSearching,   setGateSearching]   = useState(false)
+  useEffect(() => {
+    gateNameRef.current = gateName
+    try { localStorage.setItem('ft_gate_name', gateName) } catch {}
+  }, [gateName])
 
   useEffect(() => { lockedEventIdRef.current = lockedEventId }, [lockedEventId])
+
+  useEffect(() => {
+    let live = true
+    async function pollGateStats() {
+      if (!navigator.onLine || document.hidden) return
+      try {
+        const targetEv = lockedEventIdRef.current || sessionRef.current?.eventId || ''
+        const res = await getGateCount(targetEv)
+        if (live && typeof res?.totalScanned === 'number') {
+          setGateTotalScans(res.totalScanned)
+          setGateCatStats(Array.isArray(res.byCategory) ? res.byCategory : [])
+        }
+      } catch {}
+    }
+    pollGateStats()
+    const id = setInterval(pollGateStats, 30000)
+    return () => { live = false; clearInterval(id) }
+  }, [lockedEventId])
 
   useEffect(() => {
     localStorage.setItem('ft_offline_scan_queue', JSON.stringify(offlineQueue))
   }, [offlineQueue])
 
+  const syncInProgress = useRef(false)
   async function syncOfflineQueue() {
     const queue = JSON.parse(localStorage.getItem('ft_offline_scan_queue') || '[]')
-    if (!queue.length || syncingQueue) return
+    if (!queue.length || syncInProgress.current) return
+    syncInProgress.current = true
     setSyncingQueue(true)
     const remaining = []
     for (const item of queue) {
       try {
-        const res = await verifyTicket(item.code, item.eventId || lockedEventIdRef.current || '')
+        const res = await verifyTicket(item.code, item.eventId || '', item.manual)
         setLiveScans(prev => [{
           id:         `sync-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           ticketType: res.ticketType || 'eticket',
@@ -356,7 +402,9 @@ export default function ScanTicket() {
         remaining.push(item)
       }
     }
-    setOfflineQueue(remaining)
+    const done = new Set(queue.filter(item=>!remaining.includes(item)).map(item=>JSON.stringify(item)))
+    setOfflineQueue(prev=>prev.filter(item=>!done.has(JSON.stringify(item))))
+    syncInProgress.current = false
     setSyncingQueue(false)
   }
 
@@ -427,7 +475,7 @@ export default function ScanTicket() {
     }).catch(() => {
       setError('QR scanning library failed to load. Use manual entry below.')
     })
-    getAdminEvents().then(setEvents).catch(console.error)
+    getAdminEvents().then(list=>{setEvents(list);if(list[0]?.locked)setLockedEventId(list[0].id)}).catch(console.error)
     return () => stopCamera()
   }, [])
 
@@ -526,23 +574,26 @@ export default function ScanTicket() {
 
 
   // ── Verify ──────────────────────────────────────────────────
-  async function handleVerify(qrCode, isAuto = false) {
+  async function handleVerify(qrCode, isAuto = false, manual = false) {
     if (!qrCode.trim()) return
     verifyingRef.current = true
     setVerifying(true)
     setError(null)
     try {
       const raw = qrCode.trim()
-      const data = await verifyTicket(raw, lockedEventIdRef.current || '')
-
-      // Play audio feedback (Green chime or Red warning buzz)
-      if (soundEnabledRef.current) {
-        playScanSound(Boolean(data.valid))
-      }
+      const data = await verifyTicket(raw, lockedEventIdRef.current || '', manual)
 
       const t = data.ticket || {}
+      const isVipOrPass = Boolean(data.valid && (data.ticketType === 'event_pass' || /vip|table|vvip/i.test(t.category || '')))
+
+      // Play audio feedback (VIP fanfare, Green chime, or Red warning buzz)
+      if (soundEnabledRef.current) {
+        playScanSound(Boolean(data.valid), isVipOrPass)
+      }
+
       const entry = {
         id:         `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        gateName:   gateNameRef.current || 'Main Gate',
         ticketType: data.ticketType || 'eticket',
         batchTag:   t.batchTag   || 'paid',
         assignedTo: t.assignedTo || '',
@@ -551,7 +602,7 @@ export default function ScanTicket() {
         category:   t.category   || '—',
         event:      t.event      || sessionRef.current?.eventName || '—',
         valid:      Boolean(data.valid),
-        reason:     data.valid ? 'Verified & Admitted' : (data.message || 'Rejected'),
+        reason:     data.valid ? (isVipOrPass ? 'VIP / Pass Admitted' : 'Verified & Admitted') : (data.message || 'Rejected'),
         scannedAt:  new Date().toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour12: true }),
       }
 
@@ -561,7 +612,7 @@ export default function ScanTicket() {
         if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
         setFlashBanner({
           valid:   Boolean(data.valid),
-          title:   data.valid ? 'ADMITTED' : 'REJECTED',
+          title:   data.valid ? (isVipOrPass ? '⭐ VIP / PASS ADMITTED' : 'ADMITTED') : 'REJECTED',
           message: data.message,
           name:    t.buyerName || '',
           detail:  `${t.seat || ''} ${t.category ? `· ${t.category}` : ''}`.trim(),
@@ -580,8 +631,17 @@ export default function ScanTicket() {
     } catch (err) {
       if (soundEnabledRef.current) playScanSound(false)
       const isNetworkErr = !navigator.onLine || /failed to fetch|networkerror|load failed/i.test(String(err.message || ''))
+      if (isNetworkErr && qrCode.trim().startsWith('FTL1.')) {
+        setError('Live ticket requires internet. Hold entry and rescan a fresh code when online.')
+        if(isAuto) {
+          setFlashBanner({valid:false,title:'OFFLINE',message:'Hold entry. Rescan live QR online.'})
+          flashTimerRef.current=setTimeout(()=>setFlashBanner(null),3000)
+        }
+        return
+      }
       if (isNetworkErr) {
         const queuedItem = {
+          manual,
           id:       `q-${Date.now()}`,
           code:     qrCode.trim(),
           eventId:  lockedEventIdRef.current || '',
@@ -594,13 +654,13 @@ export default function ScanTicket() {
         setFlashBanner({
           valid:   false,
           title:   isNetworkErr ? 'OFFLINE — QUEUED' : 'ERROR',
-          message: isNetworkErr ? 'Network lost — queued for auto-retry when signal returns' : err.message,
+          message: isNetworkErr ? 'Unverified. Hold entry until confirmed.' : err.message,
           name:    '',
           detail:  '',
         })
         flashTimerRef.current = setTimeout(() => setFlashBanner(null), 2600)
       } else {
-        setError(isNetworkErr ? 'Network lost — scan queued locally and will retry automatically when connection returns.' : err.message)
+        setError(isNetworkErr ? 'Do not admit yet. Scan queued locally and will retry automatically when connection returns.' : err.message)
       }
     } finally {
       verifyingRef.current = false
@@ -679,7 +739,7 @@ export default function ScanTicket() {
 
   // ── Render ───────────────────────────────────────────────────
   return (
-    <div ref={kioskRef} style={{ padding: '36px 40px', maxWidth: '1320px', background: 'var(--black)' }}>
+    <div className="admin-form-page" ref={kioskRef} style={{ padding: '36px 40px', maxWidth: '1320px', background: 'var(--black)' }}>
 
       {/* ── Page header ── */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '14px', marginBottom: '28px' }}>
@@ -690,6 +750,31 @@ export default function ScanTicket() {
           <h1 style={{ fontFamily: 'var(--font-display)', fontSize: '40px', letterSpacing: '3px', color: 'var(--white)', lineHeight: '1' }}>
             SCAN TICKET
           </h1>
+          {gateTotalScans !== null && (
+            <p style={{ marginTop: '8px', display: 'inline-flex', alignItems: 'center', gap: '8px', background: 'rgba(34,197,94,0.08)', border: '1px solid rgba(34,197,94,0.28)', color: '#86efac', padding: '4px 10px', borderRadius: '999px', fontSize: '11px', fontWeight: '600' }}>
+              <span>● Live Gate Sync:</span>
+              <strong>{gateTotalScans} total admitted across all gates</strong>
+            </p>
+          )}
+          {gateCatStats.length > 0 && (
+            <div style={{ marginTop: '8px', display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+              {gateCatStats.map(c => (
+                <span key={c.name} style={{ fontSize: '11px', padding: '3px 9px', borderRadius: '8px', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)', color: 'var(--gray-light)' }}>
+                  <strong style={{ color: 'var(--gold)' }}>{c.name}:</strong> {c.entered}/{c.total}
+                </span>
+              ))}
+            </div>
+          )}
+          <div style={{ marginTop: '10px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '11px', color: 'var(--gray-mid)', textTransform: 'uppercase', letterSpacing: '1px' }}>Gate Label:</span>
+            <input
+              className="input"
+              value={gateName}
+              onChange={e => setGateName(e.target.value)}
+              placeholder="e.g. Main Gate / VIP Gate"
+              style={{ width: '190px', padding: '6px 10px', fontSize: '12px' }}
+            />
+          </div>
         </div>
 
         {/* Session controls */}
@@ -816,11 +901,11 @@ export default function ScanTicket() {
       }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '16px' }}>
           {/* Event Lock Selector */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div className="event-lock" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <span style={{ fontSize: '11px', color: 'var(--gray-mid)', fontWeight: '600', textTransform: 'uppercase' }}>🔒 Event Lock:</span>
             <select
               className="input"
-              value={lockedEventId}
+              disabled={!!events[0]?.locked} value={lockedEventId}
               onChange={e => setLockedEventId(e.target.value)}
               style={{ fontSize: '12px', padding: '6px 10px', width: 'auto', minWidth: '170px', borderColor: lockedEventId ? 'rgba(245,158,11,0.45)' : undefined }}
             >
@@ -951,7 +1036,7 @@ export default function ScanTicket() {
       </div>
 
       {/* ── Main 2-column grid: Scanner (left) + Live Side Feed (right) ── */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(340px, 1.35fr) minmax(290px, 1fr)', gap: '20px', alignItems: 'start' }}>
+      <div className="split-workspace" style={{ display: 'grid', gridTemplateColumns: 'minmax(340px, 1.35fr) minmax(290px, 1fr)', gap: '20px', alignItems: 'start' }}>
 
       {/* ── Scanner card ── */}
       <div style={{
@@ -1075,12 +1160,12 @@ export default function ScanTicket() {
                     placeholder="Paste QR / serial code here…"
                     value={manualCode}
                     onChange={e => setManualCode(e.target.value)}
-                    onKeyDown={e => e.key === 'Enter' && handleVerify(manualCode)}
+                    onKeyDown={e => e.key === 'Enter' && handleVerify(manualCode,false,true)}
                     style={{ flex: 1 }}
                   />
                   <button
                     className="btn-gold"
-                    onClick={() => handleVerify(manualCode)}
+                    onClick={() => handleVerify(manualCode,false,true)}
                     disabled={verifying || !manualCode.trim()}
                     style={{ whiteSpace: 'nowrap', opacity: !manualCode.trim() ? 0.5 : 1 }}
                   >
@@ -1088,6 +1173,63 @@ export default function ScanTicket() {
                   </button>
                 </div>
               )}
+
+              {/* Backup Gate Search by Name / Phone / Seat */}
+              <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid rgba(255,255,255,0.06)' }}>
+                <p style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '700', letterSpacing: '1px', textTransform: 'uppercase', marginBottom: '6px' }}>
+                  Backup Check-In Search (Name / Phone / Seat)
+                </p>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <input
+                    className="input"
+                    placeholder="Search attendee name, phone, or seat…"
+                    value={gateSearchQ}
+                    onChange={e => setGateSearchQ(e.target.value)}
+                    onKeyDown={async e => {
+                      if (e.key === 'Enter' && gateSearchQ.trim().length >= 2) {
+                        setGateSearching(true)
+                        try { setGateSearchRes(await gateSearchTickets(gateSearchQ.trim(), lockedEventIdRef.current || '')) } catch {}
+                        setGateSearching(false)
+                      }
+                    }}
+                    style={{ flex: 1, fontSize: '12px', padding: '8px 12px' }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={gateSearching || gateSearchQ.trim().length < 2}
+                    onClick={async () => {
+                      setGateSearching(true)
+                      try { setGateSearchRes(await gateSearchTickets(gateSearchQ.trim(), lockedEventIdRef.current || '')) } catch {}
+                      setGateSearching(false)
+                    }}
+                    style={{ fontSize: '12px', padding: '8px 12px' }}
+                  >
+                    {gateSearching ? '…' : 'Find'}
+                  </button>
+                </div>
+                {gateSearchRes.length > 0 && (
+                  <div style={{ marginTop: '8px', display: 'grid', gap: '6px', maxHeight: '190px', overflowY: 'auto' }}>
+                    {gateSearchRes.map(t => (
+                      <div key={t.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', padding: '8px 10px', borderRadius: '8px', background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.08)', fontSize: '12px' }}>
+                        <div>
+                          <strong style={{ color: 'var(--white)' }}>{t.buyerName}</strong> · <span style={{ color: 'var(--gold)' }}>{t.seat}</span> ({t.category})
+                          {t.buyerPhone && <div style={{ color: 'var(--gray-mid)', fontSize: '11px' }}>{t.buyerPhone}</div>}
+                        </div>
+                        {t.scanned ? (
+                          <span style={{ color: '#4ade80', fontSize: '11px', fontWeight: '700' }}>✓ Entered</span>
+                        ) : t.qrCode ? (
+                          <button type="button" className="btn-gold" style={{ padding: '5px 10px', fontSize: '11px' }} onClick={() => { setGateSearchRes([]); setGateSearchQ(''); handleVerify(t.qrCode, false, false) }}>
+                            Admit
+                          </button>
+                        ) : (
+                          <span style={{ color: 'var(--gray-mid)', fontSize: '11px' }}>Live QR</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -1207,7 +1349,7 @@ export default function ScanTicket() {
               </button>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '16px' }}>
+            <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '16px' }}>
               {[
                 { label: 'Holder Name', value: selectedScan.buyerName },
                 { label: 'Seat / Pass ID', value: selectedScan.seat },

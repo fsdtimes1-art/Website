@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  getStoredRole,
   getAdminEvents,
   getOnSpotBillings,
   createOnSpotBilling,
@@ -110,7 +111,7 @@ export default function OnSpotBilling() {
 
       setSuccessMsg(
         `Invoice ${res.invoiceNumber} saved! ` +
-        (deliveryType === 'eticket'
+        (res.emailFailed ? 'Email failed. The sale is saved. Do not enter it again.' : deliveryType === 'eticket'
           ? `E-Ticket & Invoice emailed to ${buyerEmail}.`
           : res.emailSent
             ? `Physical ticket recorded & Invoice emailed to ${buyerEmail}.`
@@ -198,7 +199,7 @@ export default function OnSpotBilling() {
           ON-SPOT BILLING
         </h1>
         <p style={{ color: 'var(--gray-mid)', fontSize: '13px', marginTop: '8px' }}>
-          Bill walk-in customers on event day, choose Physical Ticket Handover or Email E-Ticket, and save every invoice to the portal.
+          Record a physical ticket handover or issue an e-ticket. {getStoredRole()==='scanner' && 'Only invoices from this sign-in are visible. An admin can retrieve older invoices.'}
         </p>
       </div>
 

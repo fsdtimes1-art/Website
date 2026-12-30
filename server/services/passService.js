@@ -3,33 +3,51 @@ const PDFDocument = require('pdfkit');
 const QRCode      = require('qrcode');
 const JSZip       = require('jszip');
 
+let warnedPassSecretFallback = false;
+
 function getPassSecret() {
-  const secret = process.env.PASS_HMAC_SECRET || process.env.ADMIN_SECRET_KEY;
-  if (!secret && process.env.NODE_ENV === 'production') {
+  if (process.env.PASS_HMAC_SECRET) return process.env.PASS_HMAC_SECRET;
+  const fallback = process.env.ADMIN_SECRET_KEY;
+  if (!fallback && process.env.NODE_ENV === 'production') {
     throw new Error('PASS_HMAC_SECRET or ADMIN_SECRET_KEY must be configured in production');
   }
-  return secret || 'ft-pass-dev-secret';
+  if (fallback && process.env.NODE_ENV === 'production' && !warnedPassSecretFallback) {
+    warnedPassSecretFallback = true;
+    console.warn('⚠️ PASS_HMAC_SECRET is not set; falling back to ADMIN_SECRET_KEY. Set an independent PASS_HMAC_SECRET.');
+  }
+  return fallback || 'ft-pass-dev-secret';
 }
 
-function signPassData(data) {
-  const canonical = `${data.id}|${data.cat}|${data.name}|${data.org}|${data.role}|${data.event}|${data.phone}`;
-  return crypto.createHmac('sha256', getPassSecret()).update(canonical).digest('hex').slice(0, 24);
+function signPassData(data, secretOverride = null) {
+  const canonical = data.eid
+    ? JSON.stringify(data.reentry ? [data.eid,data.id,data.cat,data.name,data.org,data.role,data.event,data.phone,true] : [data.eid,data.id,data.cat,data.name,data.org,data.role,data.event,data.phone])
+    : `${data.id}|${data.cat}|${data.name}|${data.org}|${data.role}|${data.event}|${data.phone}${data.reentry ? '|reentry' : ''}`;
+  return crypto.createHmac('sha256', secretOverride || getPassSecret()).update(canonical).digest('hex').slice(0, 24);
 }
 
 function verifyPassSignature(parsed) {
   if (!parsed || parsed.t !== 'FT_PASS' || !parsed.sig) return false;
-  const expected = signPassData({
-    id:    parsed.id    || '',
-    cat:   parsed.cat   || 'Event Pass',
-    name:  parsed.name  || '',
-    org:   parsed.org   || '',
-    role:  parsed.role  || '',
-    event: parsed.event || '',
-    phone: parsed.phone || '',
-  });
+  const payload = {
+    eid:     parsed.eid,
+    id:      parsed.id    || '',
+    cat:     parsed.cat   || 'Event Pass',
+    name:    parsed.name  || '',
+    org:     parsed.org   || '',
+    role:    parsed.role  || '',
+    event:   parsed.event || '',
+    phone:   parsed.phone || '',
+    reentry: Boolean(parsed.reentry) || undefined,
+  };
+  const secrets = [getPassSecret()];
+  if (process.env.PASS_HMAC_SECRET_PREVIOUS) secrets.push(process.env.PASS_HMAC_SECRET_PREVIOUS);
+  if (process.env.PASS_HMAC_SECRET && process.env.ADMIN_SECRET_KEY && process.env.PASS_HMAC_SECRET !== process.env.ADMIN_SECRET_KEY) {
+    secrets.push(process.env.ADMIN_SECRET_KEY);
+  }
   const a = Buffer.from(String(parsed.sig), 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  return secrets.some((sec) => {
+    const b = Buffer.from(signPassData(payload, sec), 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  });
 }
 
 /**
@@ -39,6 +57,7 @@ function verifyPassSignature(parsed) {
 function buildPassQrPayload(pass) {
   const data = {
     t:     'FT_PASS',
+    eid:   pass.eventId || undefined,
     id:    pass.passId,
     cat:   pass.passType || 'Event Pass',
     name:  pass.holderName || '',
@@ -46,6 +65,7 @@ function buildPassQrPayload(pass) {
     role:  pass.roleOrStall || '',
     event: pass.eventName || '',
     phone: pass.phone || '',
+    ...(pass.reentryAllowed ? { reentry: true } : {}),
   };
   data.sig = signPassData(data);
   return JSON.stringify(data);

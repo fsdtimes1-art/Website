@@ -18,223 +18,107 @@ function formatTicketDateParts(dateInput) {
   return { day, date, time };
 }
 
-/**
- * Generates a PDF buffer containing one page per ticket.
- * Clean horizontal admission pass with Midnight Circuit branding,
- * black-on-white QR code, and print-friendly layout.
- *
- * @param {Array}  tickets  - array of ticket rows from DB
- * @param {Object} event    - event row
- * @param {Object} category - seat_category row
- * @param {Object} options  - { isPr, orderReference }
- * @returns {Promise<Buffer>}
- */
+// One phone-sized pass per page. Live tickets never embed a static credential.
 async function generateTicketPDF(tickets, event, category, options = {}) {
-  const isPr = Boolean(options.isPr);
-  return new Promise(async (resolve, reject) => {
-    try {
-      const doc = new PDFDocument({
-        size:    [600, 290],
-        margins: { top: 0, bottom: 0, left: 0, right: 0 },
-      });
+  const doc = new PDFDocument({size:[380,680], autoFirstPage:false, margin:0})
+  const chunks=[]
+  const result=new Promise((resolve,reject)=>{
+    doc.on('data',part=>chunks.push(part))
+    doc.on('end',()=>resolve(Buffer.concat(chunks)))
+    doc.on('error',reject)
+  })
+  const obsidian='#0A0A0A', surface='#141416', ink='#111827', muted='#6B7280', gold='#F59E0B', goldDark='#B45309', lineCol='#E5E7EB'
+  const {day,date,time}=formatTicketDateParts(event?.date)
+  const end=event?.end_time?' - '+formatTicketDateParts(event.end_time).time:''
+  const line=(value,x,y,width,size,color=ink,bold=false,align='left',height=size*1.32)=>{
+    const str=String(value||'-').replace(/\s+/g,' ').trim()
+    doc.font(bold?'Helvetica-Bold':'Helvetica').fontSize(size)
+    while(size>8.5 && doc.heightOfString(str,{width})>height)doc.fontSize(--size)
+    doc.fillColor(color).text(str,x,y,{width,height,align,ellipsis:true})
+  }
+  const field=(label,value,x,y,w,valColor=ink)=>{
+    line(label,x,y,w,8.5,muted,true)
+    line(value,x,y+13,w,13.5,valColor,true)
+  }
+  for(const t of tickets){
+    doc.addPage()
+    doc.rect(0,0,380,680).fill('#FFFFFF')
+    doc.rect(6,6,368,668).lineWidth(1).stroke('#E5E7EB')
+    // Top obsidian header + gold trim
+    doc.rect(0,0,380,162).fill(obsidian)
+    doc.rect(0,0,380,6).fill(gold)
+    if (HAS_LOGO) {
+      try { doc.image(LOGO_PATH,24,18, {height:28}) } catch {
+        doc.roundedRect(24,20,26,26,5).fill(gold)
+        line('FT',24,26,26,12,obsidian,true,'center')
+      }
+    } else {
+      doc.roundedRect(24,20,26,26,5).fill(gold)
+      line('FT',24,26,26,12,obsidian,true,'center')
+    }
+    line('FAISALABAD TIMES',58,26,170,10,'#FFFFFF',true)
+    doc.roundedRect(256,22,100,20,10).fill(surface).stroke('#374151')
+    line(t.dynamic_qr?'BOOKING RECEIPT':(options.isPr?'PR / GUEST PASS':'OFFICIAL E-TICKET'),256,27,100,8.5,gold,true,'center')
 
-      const chunks = [];
-      doc.on('data',  chunk => chunks.push(chunk));
-      doc.on('end',   ()    => resolve(Buffer.concat(chunks)));
-      doc.on('error', reject);
+    line(event?.name||'Faisalabad Times Event',24,62,332,26,'#FFFFFF',true,'left',64)
+    line(event?.venue||'Venue To Be Announced',24,132,332,10.5,'#D1D5DB',false,'left',18)
+    doc.rect(0,162,380,4).fill(gold)
 
-      const { day, date, time } = formatTicketDateParts(event?.date);
-      const timeRange = event?.end_time
-        ? `${time} – ${formatTicketDateParts(event.end_time).time}`
-        : time;
-      const seatLabel = (event?.has_assigned_seating || category?.has_assigned_seating)
-        ? 'SEAT NUMBER'
-        : 'PASS NUMBER';
+    // Date & Time strip
+    doc.roundedRect(22,176,336,52,8).fill('#F8FAFC').stroke(lineCol)
+    field(day.toUpperCase(),date,34,186,154)
+    doc.moveTo(194,184).lineTo(194,220).lineWidth(0.8).stroke(lineCol)
+    field('TIME (PKT)',time+end,206,186,142)
 
-      for (let i = 0; i < tickets.length; i++) {
-        const ticket = tickets[i];
-        if (i > 0) doc.addPage();
+    // Attendee & Pass details grid
+    field('TICKET HOLDER',t.buyer_name||'Guest',24,244,200)
+    field(event?.has_assigned_seating||category?.has_assigned_seating?'SEAT NUMBER':'PASS NUMBER',t.seat_number,236,244,120,goldDark)
+    doc.moveTo(24,286).lineTo(356,286).lineWidth(0.7).stroke(lineCol)
 
-        const orderRef = options.orderReference
-          || (ticket.purchase_id ? String(ticket.purchase_id).slice(-8).toUpperCase() : '—');
-        const priceText = isPr
-          ? 'PKR 0 (PR)'
-          : `PKR ${Number(category?.price || 0).toLocaleString()}`;
+    field(options.isPr?'TICKET TYPE (PR)':'TICKET TYPE',category?.name||'General',24,298,200)
+    field('BOOKING REFERENCE',options.orderReference||String(t.purchase_id||'').slice(-8).toUpperCase(),236,298,120)
+    doc.moveTo(24,340).lineTo(356,340).lineWidth(0.7).stroke(lineCol)
 
-        // Outer white print-friendly pass surface
-        doc.rect(0, 0, 600, 290).fill('#ffffff');
+    const priceText = options.isPr ? 'PKR 0 (COMPLIMENTARY)' : (category?.price != null ? `PKR ${Number(category.price).toLocaleString('en-PK')}` : 'CONFIRMED')
+    field('TICKET PRICE',priceText,24,352,200)
+    doc.roundedRect(244,354,112,24,12).fill('#ECFDF5').stroke('#A7F3D0')
+    line('CONFIRMED',244,361,112,9.5,'#047857',true,'center')
 
-        // Compact branded Midnight Circuit header
-        doc.rect(0, 0, 600, 52).fill('#070b13');
-        doc.rect(0, 0, 600, 3).fill('#29dcff');
+    // Perforated tear-off divider with side notches
+    doc.save().dash(5,{space:4}).moveTo(16,400).lineTo(364,400).stroke('#9CA3AF').restore()
+    doc.circle(0,400,11).fill('#E5E7EB')
+    doc.circle(380,400,11).fill('#E5E7EB')
 
-        if (HAS_LOGO) {
-          try {
-            doc.image(LOGO_PATH, 20, 12, { width: 28, height: 28 });
-          } catch (_) {}
-        }
-
-        const brandX = HAS_LOGO ? 56 : 22;
-        doc
-          .fillColor('#29dcff')
-          .font('Helvetica-Bold')
-          .fontSize(13)
-          .text('FAISALABAD TIMES', brandX, 14, { width: 240, lineBreak: false });
-        doc
-          .fillColor('#91a5bb')
-          .font('Helvetica')
-          .fontSize(7.5)
-          .text('OFFICIAL E-TICKET', brandX, 31, { width: 240, lineBreak: false });
-
-        // Status pill (right side of header)
-        const statusLabel = isPr ? 'PR / GUEST PASS' : 'CONFIRMED';
-        const statusBg    = isPr ? '#fffbeb' : '#ecfdf5';
-        const statusFg    = isPr ? '#b45309' : '#059669';
-        doc.roundedRect(466, 15, 114, 22, 11).fill(statusBg);
-        doc
-          .fillColor(statusFg)
-          .font('Helvetica-Bold')
-          .fontSize(8)
-          .text(`Status: ${statusLabel}`, 466, 22, { width: 114, align: 'center' });
-
-        // ── Left Event & Attendee Information ──────────────────
-        const leftX = 22;
-        const leftW = 376;
-
-        // Event Name (most prominent text after brand identity)
-        doc
-          .fillColor('#070b13')
-          .font('Helvetica-Bold')
-          .fontSize(17.5)
-          .text(String(event?.name || 'Faisalabad Times Event'), leftX, 66, {
-            width: leftW,
-            height: 44,
-            ellipsis: true,
-            lineGap: 1.5,
-          });
-
-        // Date, Time & Venue
-        doc
-          .fillColor('#334155')
-          .font('Helvetica-Bold')
-          .fontSize(9.5)
-          .text(`${day}, ${date} · ${timeRange}`, leftX, 113, { width: leftW, ellipsis: true });
-        doc
-          .fillColor('#64748b')
-          .font('Helvetica')
-          .fontSize(9)
-          .text(String(event?.venue || 'Venue To Be Announced'), leftX, 128, { width: leftW, ellipsis: true });
-
-        // Subtle rule
-        doc.moveTo(leftX, 147).lineTo(398, 147).strokeColor('#e2e8f0').lineWidth(0.75).stroke();
-
-        // Structured 2-row metadata grid (no heavy boxes)
-        const drawField = (label, value, x, y, w) => {
-          doc
-            .fillColor('#64748b')
-            .font('Helvetica-Bold')
-            .fontSize(7)
-            .text(label, x, y, { width: w, lineBreak: false });
-          doc
-            .fillColor('#070b13')
-            .font('Helvetica-Bold')
-            .fontSize(10.5)
-            .text(String(value || '—'), x, y + 11, { width: w, height: 16, ellipsis: true });
-        };
-
-        drawField('TICKET HOLDER', ticket.buyer_name || 'Guest', leftX, 158, 210);
-        drawField('TICKET TYPE',   category?.name || 'General',  244,   158, 154);
-
-        drawField(seatLabel,           ticket.seat_number || '—', leftX, 198, 122);
-        drawField('TICKET PRICE',      priceText,                 154,   198, 114);
-        drawField('BOOKING REFERENCE', orderRef,                  278,   198, 120);
-
-        // Discreet Footer
-        doc.moveTo(leftX, 240).lineTo(398, 240).strokeColor('#e2e8f0').lineWidth(0.75).stroke();
-        doc
-          .fillColor('#64748b')
-          .font('Helvetica-Bold')
-          .fontSize(7.5)
-          .text('Issued via Faisalabad Times', leftX, 249, { width: 260, lineBreak: false });
-        doc
-          .fillColor('#64748b')
-          .font('Helvetica')
-          .fontSize(7.2)
-          .text('Keep this ticket accessible on your phone or bring a printed copy. Do not share your QR code with others.', leftX, 260, {
-            width: 300,
-            lineGap: 1,
-          });
-        doc
-          .fillColor('#94a3b8')
-          .font('Helvetica')
-          .fontSize(6.5)
-          .text(`ID: ${String(ticket.id || '').slice(0, 8).toUpperCase()}`, 328, 269, { width: 70, align: 'right' });
-
-        // ── Subtle Perforated Divider ───────────────────────────
-        doc.save();
-        doc
-          .moveTo(416, 56)
-          .lineTo(416, 286)
-          .dash(4, { space: 4 })
-          .strokeColor('#cbd5e1')
-          .lineWidth(1)
-          .stroke();
-        doc.restore();
-
-        // Perforation notches
-        doc.circle(416, 52, 5).fill('#f1f5f9');
-        doc.circle(416, 290, 5).fill('#f1f5f9');
-
-        // ── Right QR Code Stub ──────────────────────────────────
-        const stubX = 432;
-        const stubW = 148;
-
-        doc
-          .fillColor('#070b13')
-          .font('Helvetica-Bold')
-          .fontSize(8.5)
-          .text('SCAN FOR ENTRY', stubX, 66, { width: stubW, align: 'center' });
-
-        const qrDataUrl = await QRCode.toDataURL(ticket.qr_code, {
-          width:  240,
-          margin: 2,
-          color: {
-            dark:  '#000000',
-            light: '#ffffff',
-          },
-        });
-        const qrBase64 = qrDataUrl.replace(/^data:image\/png;base64,/, '');
-        const qrBuffer = Buffer.from(qrBase64, 'base64');
-
-        // White QR frame with clear border
-        doc.roundedRect(444, 82, 124, 124, 6).fillAndStroke('#ffffff', '#cbd5e1');
-        doc.image(qrBuffer, 449, 87, { width: 114, height: 114 });
-
-        doc
-          .fillColor('#475569')
-          .font('Helvetica')
-          .fontSize(7.5)
-          .text('Present this QR code at the venue entrance.', stubX, 214, { width: stubW, align: 'center' });
-        doc
-          .fillColor('#64748b')
-          .font('Helvetica-Bold')
-          .fontSize(7.5)
-          .text('Valid for one admission only.', stubX, 234, { width: stubW, align: 'center' });
-
-        if (tickets.length > 1) {
-          doc
-            .fillColor('#108fb5')
-            .font('Helvetica-Bold')
-            .fontSize(8)
-            .text(`Ticket ${i + 1} of ${tickets.length}`, stubX, 256, { width: stubW, align: 'center' });
+    if(t.dynamic_qr){
+      doc.roundedRect(24,424,332,206,12).fill('#F8FAFC').stroke(lineCol)
+      line('LIVE QR REQUIRED',42,448,296,10.5,goldDark,true,'center')
+      line('Open My Tickets at entry',42,474,296,19,ink,true,'center')
+      line('Use your booking email and internet access to display your rotating entry QR. This receipt cannot be scanned.',50,512,280,12,muted,false,'center',54)
+      const portal=new URL('/my-tickets',process.env.CLIENT_URL||'https://www.faisalabadtimes.co').href
+      doc.roundedRect(89,576,202,34,7).fill(obsidian)
+      line('Open My Tickets',89,587,202,12,gold,true,'center')
+      doc.link(89,576,202,34,portal)
+    }else{
+      doc.roundedRect(78,414,224,204,10).fill('#FFFFFF').stroke('#D1D5DB')
+      // Gold corner brackets around QR card
+      doc.rect(78,414,18,3).fill(gold); doc.rect(78,414,3,18).fill(gold)
+      doc.rect(284,414,18,3).fill(gold); doc.rect(299,414,3,18).fill(gold)
+      doc.rect(78,615,18,3).fill(gold); doc.rect(78,600,3,18).fill(gold)
+      doc.rect(284,615,18,3).fill(gold); doc.rect(299,600,3,18).fill(gold)
+      const {modules}=QRCode.create(t.qr_code,{errorCorrectionLevel:'M'})
+      const step=184/(modules.size+8)
+      for(let y=0;y<modules.size;y++){
+        for(let x=0;x<modules.size;x++){
+          if(modules.get(y,x))doc.rect(98+(x+4)*step,422+(y+4)*step,step+.03,step+.03)
         }
       }
-
-      doc.end();
-    } catch (err) {
-      reject(err);
+      doc.fill('#000000')
+      line('SCAN FOR ENTRY',24,625,332,10.5,ink,true,'center')
     }
-  });
+    line('Issued via Faisalabad Times  ·  Valid for one admission only  ·  Keep QR private',20,648,340,9,muted,false,'center')
+  }
+  doc.end()
+  return result
 }
 
 /**

@@ -1,5 +1,5 @@
-import { Routes, Route, Navigate, useNavigate } from 'react-router-dom'
-import { useEffect, useState }                    from 'react'
+import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { Fragment, useEffect, useState }                    from 'react'
 import { getStoredKey, getStoredRole, getStoredLoginAt, clearStoredKey } from './lib/api'
 import Sidebar        from './components/Sidebar'
 import Login          from './pages/Login'
@@ -11,9 +11,10 @@ import ScanTicket     from './pages/ScanTicket'
 import Portfolio      from './pages/Portfolio'
 import PhysicalTickets from './pages/PhysicalTickets'
 import EventPasses    from './pages/EventPasses'
-import OnSpotBilling  from './pages/OnSpotBilling'
 import AccessKeys     from './pages/AccessKeys'
 import AuditLogs      from './pages/AuditLogs'
+import VenueGate      from './pages/VenueGate'
+import Promotions     from './pages/Promotions'
 
 const SCANNER_SESSION_MS = 60 * 60 * 1000 // 1 hour
 
@@ -55,11 +56,17 @@ function RequireAdmin({ children }) {
 }
 
 function AdminShell({ children }) {
+  const location = useLocation()
+  const [compact,setCompact] = useState(()=>localStorage.getItem('ft_compact')==='1')
+  function toggleCompact() {
+    localStorage.setItem('ft_compact', compact ? '0' : '1')
+    setCompact(!compact)
+  }
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
   return (
-    <div style={{ display: 'flex', minHeight: '100vh' }}>
-      <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+    <div className={compact ? "compact-shell" : ""} style={{ display: 'flex', minHeight: '100vh' }}>
+      <Sidebar compact={compact} toggleCompact={toggleCompact} isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
       {sidebarOpen && (
         <div
@@ -75,7 +82,7 @@ function AdminShell({ children }) {
         />
       )}
 
-      <main style={{
+      <main className="workspace" style={{
         flex:       1,
         marginLeft: 'var(--sidebar-w)',
         minHeight:  '100vh',
@@ -84,6 +91,7 @@ function AdminShell({ children }) {
       }}>
         <div className="mobile-topbar">
           <button
+            aria-label="Open navigation" aria-expanded={sidebarOpen}
             onClick={() => setSidebarOpen(true)}
             style={{
               background:     'transparent',
@@ -112,7 +120,7 @@ function AdminShell({ children }) {
           <div style={{ width: 36 }} />
         </div>
 
-        {children}
+        {location.pathname === '/purchases' ? <Fragment key={location.key}>{children}</Fragment> : children}
       </main>
     </div>
   )
@@ -146,9 +154,6 @@ export default function App() {
       <Route path="/event-passes" element={
         <RequireAuth><RequireAdmin><AdminShell><EventPasses /></AdminShell></RequireAdmin></RequireAuth>
       } />
-      <Route path="/on-spot-billing" element={
-        <RequireAuth><AdminShell><OnSpotBilling /></AdminShell></RequireAuth>
-      } />
       <Route path="/portfolio" element={
         <RequireAuth><RequireAdmin><AdminShell><Portfolio /></AdminShell></RequireAdmin></RequireAuth>
       } />
@@ -157,6 +162,12 @@ export default function App() {
       } />
       <Route path="/audit-logs" element={
         <RequireAuth><RequireAdmin><AdminShell><AuditLogs /></AdminShell></RequireAdmin></RequireAuth>
+      } />
+      <Route path="/venue-gate" element={
+        <RequireAuth><RequireAdmin><AdminShell><VenueGate /></AdminShell></RequireAdmin></RequireAuth>
+      } />
+      <Route path="/promotions" element={
+        <RequireAuth><RequireAdmin><AdminShell><Promotions /></AdminShell></RequireAdmin></RequireAuth>
       } />
 
       {/* Scan — open to both roles */}

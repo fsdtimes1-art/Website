@@ -74,15 +74,16 @@ async function request(path, options = {}, useAdminBase = true) {
 // AUTH
 // ============================================================
 
-export async function loginAdminKey(key) {
+export async function loginAdminKey(key,code='') {
   const res = await fetch(`${BASE}/login`, {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ key }),
+    body: JSON.stringify({ key,code }),
   })
-  if (!res.ok) return null
-  return res.json()
+  const data=await res.json()
+  if (!res.ok) throw Error(data.error || 'Sign-in failed')
+  return data
 }
 
 export async function verifyAdminKey(key) {
@@ -118,12 +119,155 @@ export async function getAuditLogs() {
 }
 
 // ============================================================
+// VENUE GATE (EVENT-WISE OFFLINE HANDOVER & REPORTS)
+// ============================================================
+
+export async function getVenueEvents() {
+  return request('/venue/events')
+}
+
+export async function startVenueHandover(eventId, fingerprint) {
+  return request('/venue/start', {
+    method: 'POST',
+    body:   JSON.stringify({ eventId, fingerprint }),
+  })
+}
+
+export async function getVenueEventReport(eventId) {
+  return request(`/venue/report/${eventId}`)
+}
+
+// ============================================================
 // DASHBOARD
 // ============================================================
 
-export async function getDashboard(eventId) {
-  const qs = eventId ? `?eventId=${eventId}` : ''
+export async function getDashboard(eventId, range = 'all') {
+  const params = new URLSearchParams()
+  if (eventId) params.set('eventId', eventId)
+  if (range && range !== 'all') params.set('range', range)
+  const qs = params.toString() ? `?${params.toString()}` : ''
   return request(`/dashboard${qs}`)
+}
+
+export async function retryFailedAlerts() {
+  return request('/alerts/retry', { method: 'POST' })
+}
+
+export async function getWaitlistReady() {
+  return request('/waitlist-ready')
+}
+
+export async function updatePurchaseEmail(id, email) {
+  return request(`/purchases/${id}/email`, {
+    method: 'PATCH',
+    body: JSON.stringify({ email }),
+  })
+}
+
+export async function updateTicketRefund(ticketId, refundStatus, refundRef = '') {
+  return request(`/tickets/${ticketId}/refund`, {
+    method: 'PATCH',
+    body: JSON.stringify({ refundStatus, refundRef }),
+  })
+}
+
+export async function sendEventRecap(eventId) {
+  return request(`/events/${eventId}/send-recap`, { method: 'POST' })
+}
+
+export async function promoteEvent(eventId) {
+  return request(`/events/${eventId}/promote`, { method: 'POST' })
+}
+
+export async function remindIncompleteOrders(eventId = null) {
+  return request('/purchases/remind-incomplete', {
+    method: 'POST',
+    body: JSON.stringify({ eventId, includeReminded: true }),
+  })
+}
+
+export async function previewCampaign({ eventId, audience, sourceEventId = '', includeReminded = true }) {
+  const qs = new URLSearchParams({
+    eventId,
+    audience,
+    includeReminded: String(includeReminded),
+  })
+  if (sourceEventId) qs.set('sourceEventId', sourceEventId)
+  return request(`/campaigns/preview?${qs.toString()}`)
+}
+
+export async function sendCampaign(payload) {
+  return request('/campaigns/send', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function runMaintenanceCleanup() {
+  return request('/maintenance/cleanup', { method: 'POST' })
+}
+
+export async function getStorageHealth() {
+  return request('/storage-health')
+}
+
+export async function purgeOldProofs() {
+  return request('/maintenance/purge-proofs', { method: 'POST' })
+}
+
+export async function blockBuyer(identifier, reason = 'Repeated invalid payment proof') {
+  return request('/blocklist', {
+    method: 'POST',
+    body: JSON.stringify({ identifier, reason }),
+  })
+}
+
+export async function getBlocklist() {
+  return request('/blocklist')
+}
+
+export async function unblockBuyer(id) {
+  return request(`/blocklist/${id}`, { method: 'DELETE' })
+}
+
+export async function downloadEventSnapshot(eventId, slug = 'event') {
+  const token = getStoredKey()
+  const res = await fetch(`${BASE}/events/${eventId}/snapshot`, {
+    credentials: 'include',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  if (!res.ok) throw new Error('Snapshot export failed')
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `FT-snapshot-${slug}.json`
+  document.body.appendChild(a); a.click(); document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 1500)
+}
+
+export async function gateSearchTickets(q, eventId = '') {
+  const params = new URLSearchParams({ q })
+  if (eventId) params.set('eventId', eventId)
+  const token = getStoredKey()
+  const res = await fetch(`${ROOT_API}/tickets/gate-search?${params.toString()}`, {
+    credentials: 'include',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || 'Search failed')
+  return data.tickets || []
+}
+
+export async function getGateCount(eventId = '') {
+  const qs = eventId ? `?eventId=${encodeURIComponent(eventId)}` : ''
+  const token = getStoredKey()
+  const res = await fetch(`${ROOT_API}/tickets/gate-count${qs}`, {
+    credentials: 'include',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  if (!res.ok) throw new Error('Gate count unavailable')
+  return res.json()
 }
 
 // ============================================================
@@ -200,8 +344,14 @@ export async function downloadSeparatePurchasePdfs(purchaseId, label) {
   return { blobUrl, filename: `tickets-${safe}.zip` }
 }
 
-export async function verifyWhatsappPurchase(id) {
-  return request(`/purchases/${id}/verify-whatsapp`, { method: 'PATCH' })
+export const retryOrderAlert=id=>request('/purchases/'+id+'/retry-alert',{method:'POST'})
+export async function verifyWhatsappPurchase(id,body) {
+  const response=await fetch(BASE+'/purchases/'+id+'/verify-whatsapp',{
+    method:'PATCH',credentials:'include',headers:{Authorization:'Bearer '+getStoredKey()},body
+  })
+  const result=await response.json()
+  if(!response.ok) throw Error(result.error || 'Payment verification failed')
+  return result
 }
 
 export async function deletePendingPurchase(id) {
@@ -212,10 +362,10 @@ export async function resendTicketEmail(id) {
   return request(`/purchases/${id}/resend-email`, { method: 'POST' })
 }
 
-export async function voidETicket(ticketId, releaseSeat = false) {
+export async function voidETicket(ticketId, releaseSeat = false, allowScanned = false) {
   return request(`/tickets/${ticketId}/void`, {
     method: 'PATCH',
-    body:   JSON.stringify({ releaseSeat }),
+    body:   JSON.stringify({ releaseSeat, allowScanned }),
   })
 }
 
@@ -268,10 +418,10 @@ export async function uploadEventArtwork(file) {
   return data
 }
 
-export async function reviewPurchase(purchaseId, { action, reason = '' }) {
+export async function reviewPurchase(purchaseId, { action, reason = '',bankChecked=false }) {
   return request(`/purchases/${purchaseId}/review`, {
     method: 'POST',
-    body:   JSON.stringify({ action, reason }),
+    body:   JSON.stringify({ action, reason,bankChecked }),
   })
 }
 
@@ -327,10 +477,10 @@ export async function reorderPortfolioItems(orderedIds) {
 // TICKET VERIFY  (not under /admin prefix)
 // ============================================================
 
-export async function verifyTicket(qrCode, eventId = '') {
-  return request(`/tickets/verify/${encodeURIComponent(qrCode)}`, {
+export async function verifyTicket(qrCode, eventId = '', manual = false) {
+  return request('/tickets/verify', {
     method: 'POST',
-    body: JSON.stringify(eventId ? { eventId } : {}),
+    body: JSON.stringify({qrCode,eventId,manual}),
   }, false)
 }
 
@@ -490,41 +640,15 @@ export async function generateEventPassFile(formData, downloadMode = 'combined')
 }
 
 // ============================================================
-// ON-SPOT EVENT DAY BILLING
-// ============================================================
-
-export async function getOnSpotBillings(eventId) {
-  const qs = eventId ? `?eventId=${eventId}` : ''
-  return request(`/on-spot-billing${qs}`)
+export const recordCollection=payload=>request('/collections',{method:'POST',body:JSON.stringify(payload)})
+export async function closingPdf(eventId) {
+  const response=await fetch(BASE+'/closing.pdf?format=json&eventId='+encodeURIComponent(eventId),{headers:{Authorization:'Bearer '+getStoredKey()}})
+  if(!response.ok) throw Error('Report unavailable')
+  const raw=atob((await response.json()).pdf)
+  if(!raw.startsWith('%PDF-')) throw Error('Invalid report')
+  return new Blob([Uint8Array.from(raw,c=>c.charCodeAt(0))],{type:'application/pdf'})
 }
 
-export async function createOnSpotBilling(payload) {
-  return request('/on-spot-billing', {
-    method: 'POST',
-    body:   JSON.stringify(payload),
-  })
-}
-
-export async function deleteOnSpotBilling(purchaseId) {
-  return request(`/on-spot-billing/${purchaseId}`, { method: 'DELETE' })
-}
-
-export async function downloadOnSpotInvoicePdf(purchaseId, invoiceNumber) {
-  const res = await fetch(`${BASE}/on-spot-billing/${purchaseId}/invoice-pdf`, {
-    credentials: 'include',
-    headers:     { 'x-admin-key': getStoredKey() },
-  })
-  if (!res.ok) {
-    let errMsg = `HTTP ${res.status}`
-    try { const j = await res.json(); errMsg = j.error || errMsg } catch (_) {}
-    throw new Error(errMsg)
-  }
-  const blob    = await res.blob()
-  const blobUrl = URL.createObjectURL(blob)
-  return { blobUrl, filename: `${invoiceNumber || 'invoice'}.pdf` }
-}
-
-// ============================================================
 // PURCHASES — EXCEL EXPORT (SpreadsheetML — no external deps)
 // ============================================================
 
@@ -537,17 +661,39 @@ export async function downloadOnSpotInvoicePdf(purchaseId, invoiceNumber) {
  * @param {string} eventName  - event name for the sheet title
  * @param {string} filename   - optional filename (default: ticket-sales-YYYY-MM-DD.xls)
  */
-export function exportPurchasesCSV(purchases, eventName, filename) {
+export function exportPurchasesCSV(purchases, eventName, filename, { clientMode = false } = {}) {
   const stamp = new Date().toISOString().split('T')[0]
   const title = eventName || 'All Events'
 
-  // ── Totals (paid orders only) ───────────────────────────────
-  const paid    = purchases.filter(p => p.status === 'completed' || p.status === 'whatsapp_verified')
-  const totTix  = paid.reduce((s, p) => s + (p.tickets?.length || 0), 0)
-  const buyers  = new Set(paid.map(p => p.buyer_email || p.buyer_name)).size
-  const gross   = paid.reduce((s, p) => s + Number(p.total_amount  || 0), 0)
-  const svcSum  = paid.reduce((s, p) => s + Number(p.service_fee   || 0), 0)
-  const base    = gross - svcSum
+  const splitOrder = (p) => {
+    const isCompleted = p.status === 'completed'
+    const tList = p.tickets || []
+    const totalCount = tList.length > 0 ? tList.length : Number(p.quantity || 1)
+    const voidedCount = tList.filter(t => t.voided).length
+    const activeCount = Math.max(0, totalCount - voidedCount)
+    const gross = isCompleted ? Number(p.total_amount || 0) : 0
+    const isFreeOrPr = gross === 0 || p.added_by === 'pr_comp'
+    const feePerUnit = isFreeOrPr ? 0 : Number(p.seat_categories?.service_fee ?? tList[0]?.seat_categories?.service_fee ?? 220)
+    const grossFee = isFreeOrPr ? 0 : Math.min(gross, feePerUnit * totalCount)
+    const grossTicket = Math.max(0, gross - grossFee)
+    const netTicket = isCompleted && totalCount ? (p.netTicketSales ?? Math.round((grossTicket * activeCount) / totalCount)) : 0
+    const netFee = isCompleted && totalCount ? (p.netServiceFee ?? Math.round((grossFee * activeCount) / totalCount)) : 0
+    const netGross = netTicket + netFee
+    const voidedAmt = clientMode ? Math.max(0, grossTicket - netTicket) : Math.max(0, gross - netGross)
+    return { activeCount, grossTicket, grossFee, gross, netTicket, netFee, netGross, voidedAmt }
+  }
+
+  // ── Totals (completed orders only) ──────────────────────────
+  const paid      = purchases.filter(p => p.status === 'completed')
+  const totTix    = paid.reduce((s, p) => s + splitOrder(p).activeCount, 0)
+  const buyers    = new Set(paid.map(p => p.buyer_email || p.buyer_name)).size
+  const netTicketTotal = paid.reduce((s, p) => s + splitOrder(p).netTicket, 0)
+  const netFeeTotal    = paid.reduce((s, p) => s + splitOrder(p).netFee, 0)
+  const grossTotal     = paid.reduce((s, p) => s + splitOrder(p).gross, 0)
+  const netGrossTotal  = netTicketTotal + netFeeTotal
+  const voidsTotal     = clientMode
+    ? paid.reduce((s, p) => s + splitOrder(p).voidedAmt, 0)
+    : Math.max(0, grossTotal - netGrossTotal)
 
   // ── SpreadsheetML XML helpers ───────────────────────────────
   const cell = (value, type = 'String', styleId = '') => {
@@ -563,117 +709,86 @@ export function exportPurchasesCSV(purchases, eventName, filename) {
 
   // ── Data rows ───────────────────────────────────────────────
   const dataRows = purchases.map(p => {
-    const date   = p.created_at ? new Date(p.created_at).toLocaleDateString('en-PK', { timeZone: 'Asia/Karachi', day:'2-digit', month:'short', year:'numeric' }) : ''
-    const qty    = (p.tickets || []).length
-    const svc    = Number(p.service_fee || 0)
-    const tot    = Number(p.total_amount || 0)
-    const seats  = (p.tickets || []).map(t => t.seat_number).filter(Boolean).join(', ')
+    const orderNo = p.transfer_ref || p.id?.slice(-8).toUpperCase() || ''
+    const date    = p.created_at ? new Date(p.created_at).toLocaleDateString('en-PK', { timeZone: 'Asia/Karachi', day:'2-digit', month:'short', year:'numeric' }) : ''
+    const s       = splitOrder(p)
+    const seats   = (p.tickets || []).map(t => t.voided ? `${t.seat_number} (VOID)` : t.seat_number).filter(Boolean).join(', ')
+    if (clientMode) {
+      return row(
+        cell(orderNo,               'String', 'data'),
+        cell(date,                  'String', 'data'),
+        cell(p.buyer_name  || '',   'String', 'data'),
+        cell(p.buyer_phone || '',   'String', 'data'),
+        cell(p.events?.name || '',  'String', 'data'),
+        cell(p.seat_categories?.name || '', 'String', 'data'),
+        cell(p.status       || '',  'String', 'data'),
+        cell(s.activeCount,         'Number', 'num'),
+        cell(s.grossTicket,         'Number', 'num'),
+        cell(s.voidedAmt,           'Number', 'num'),
+        cell(s.netTicket,           'Number', 'numBold'),
+        cell(seats,                 'String', 'data'),
+      )
+    }
     return row(
-      cell(date,                 'String', 'data'),
-      cell(p.buyer_name  || '',  'String', 'data'),
-      cell(p.buyer_email || '',  'String', 'data'),
-      cell(p.buyer_phone || '',  'String', 'data'),
-      cell(p.events?.name || '', 'String', 'data'),
-      cell(p.status       || '', 'String', 'data'),
-      cell(qty,    'Number', 'num'),
-      cell(tot - svc, 'Number', 'num'),
-      cell(svc,       'Number', 'num'),
-      cell(tot,       'Number', 'numBold'),
-      cell(seats, 'String', 'data'),
+      cell(orderNo,               'String', 'data'),
+      cell(date,                  'String', 'data'),
+      cell(p.buyer_name  || '',   'String', 'data'),
+      cell(p.buyer_email || '',   'String', 'data'),
+      cell(p.buyer_phone || '',   'String', 'data'),
+      cell(p.events?.name || '',  'String', 'data'),
+      cell(p.status       || '',  'String', 'data'),
+      cell(s.activeCount,         'Number', 'num'),
+      cell(s.netTicket,           'Number', 'num'),
+      cell(s.netFee,              'Number', 'num'),
+      cell(s.gross,               'Number', 'num'),
+      cell(s.voidedAmt,           'Number', 'num'),
+      cell(s.netGross,            'Number', 'numBold'),
+      cell(seats,                 'String', 'data'),
     )
   }).join('\n')
 
   // ── Full XML ────────────────────────────────────────────────
+  const colDefs = clientMode
+    ? `<Column ss:Width="90"/><Column ss:Width="80"/><Column ss:Width="130"/><Column ss:Width="100"/><Column ss:Width="140"/><Column ss:Width="100"/><Column ss:Width="85"/><Column ss:Width="55"/><Column ss:Width="110"/><Column ss:Width="85"/><Column ss:Width="115"/><Column ss:Width="130"/>`
+    : `<Column ss:Width="90"/><Column ss:Width="80"/><Column ss:Width="130"/><Column ss:Width="160"/><Column ss:Width="100"/><Column ss:Width="140"/><Column ss:Width="85"/><Column ss:Width="55"/><Column ss:Width="110"/><Column ss:Width="95"/><Column ss:Width="90"/><Column ss:Width="85"/><Column ss:Width="100"/><Column ss:Width="130"/>`
+
+  const summaryBlock = clientMode
+    ? `${row(cell('ACTIVE TICKETS','String','statLabel'), cell('UNIQUE BUYERS','String','statLabel'), cell('GROSS TICKET SALES (EXCL. FEE)','String','statLabel'), cell('VOIDED / TRIAL (PKR)','String','statLabel'), cell('NET CLIENT SETTLEMENT (PKR)','String','statLabel'))}
+       ${row(cell(totTix,'Number','statVal'), cell(buyers,'Number','statVal'), cell(netTicketTotal + voidsTotal,'Number','statVal'), cell(voidsTotal,'Number','statVal'), cell(netTicketTotal,'Number','statGold'))}`
+    : `${row(cell('ACTIVE TICKETS','String','statLabel'), cell('UNIQUE BUYERS','String','statLabel'), cell('TICKET SALES (EXCL. FEE)','String','statLabel'), cell('SERVICE FEES (PKR)','String','statLabel'), cell('VOIDED / TRIAL (PKR)','String','statLabel'), cell('NET GROSS (PKR)','String','statLabel'))}
+       ${row(cell(totTix,'Number','statVal'), cell(buyers,'Number','statVal'), cell(netTicketTotal,'Number','statVal'), cell(netFeeTotal,'Number','statVal'), cell(voidsTotal,'Number','statVal'), cell(netGrossTotal,'Number','statGold'))}`
+
+  const headerRow = clientMode
+    ? row(cell('Order No','String','hdr'), cell('Date','String','hdr'), cell('Buyer Name','String','hdr'), cell('Phone','String','hdr'), cell('Event','String','hdr'), cell('Category','String','hdr'), cell('Status','String','hdr'), cell('Tickets','String','hdr'), cell('Ticket Value (Excl. Fee)','String','hdr'), cell('Voided / Trial','String','hdr'), cell('Net Ticket Sales (PKR)','String','hdr'), cell('Seats','String','hdr'))
+    : row(cell('Order No','String','hdr'), cell('Date','String','hdr'), cell('Buyer Name','String','hdr'), cell('Email','String','hdr'), cell('Phone','String','hdr'), cell('Event','String','hdr'), cell('Status','String','hdr'), cell('Tickets','String','hdr'), cell('Ticket Sales (Excl. Fee)','String','hdr'), cell('Service Fee (PKR)','String','hdr'), cell('Gross (PKR)','String','hdr'), cell('Voided / Trial','String','hdr'), cell('Net Gross (PKR)','String','hdr'), cell('Seats','String','hdr'))
+
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <?mso-application progid="Excel.Sheet"?>
 <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
   xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"
   xmlns:html="http://www.w3.org/TR/REC-html40">
 <Styles>
-  <Style ss:ID="title">
-    <Alignment ss:Horizontal="Left"/>
-    <Font ss:Bold="1" ss:Size="14" ss:Color="#FFD600"/>
-    <Interior ss:Color="#0a0a0a" ss:Pattern="Solid"/>
-  </Style>
-  <Style ss:ID="subTitle">
-    <Font ss:Size="10" ss:Color="#9ca3af"/>
-    <Interior ss:Color="#0a0a0a" ss:Pattern="Solid"/>
-  </Style>
-  <Style ss:ID="statLabel">
-    <Font ss:Bold="1" ss:Size="9" ss:Color="#6b7280"/>
-    <Interior ss:Color="#1a1a1a" ss:Pattern="Solid"/>
-  </Style>
-  <Style ss:ID="statVal">
-    <Font ss:Bold="1" ss:Size="13" ss:Color="#ffffff"/>
-    <Interior ss:Color="#1a1a1a" ss:Pattern="Solid"/>
-    <NumberFormat ss:Format="#,##0"/>
-  </Style>
-  <Style ss:ID="statGold">
-    <Font ss:Bold="1" ss:Size="13" ss:Color="#FFD600"/>
-    <Interior ss:Color="#1a1a1a" ss:Pattern="Solid"/>
-    <NumberFormat ss:Format="#,##0"/>
-  </Style>
-  <Style ss:ID="hdr">
-    <Alignment ss:Horizontal="Center"/>
-    <Font ss:Bold="1" ss:Size="10" ss:Color="#FFD600"/>
-    <Interior ss:Color="#0a0a0a" ss:Pattern="Solid"/>
-    <Borders>
-      <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#FFD600"/>
-    </Borders>
-  </Style>
-  <Style ss:ID="data">
-    <Font ss:Size="10" ss:Color="#1a1a1a"/>
-    <Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#e5e7eb"/></Borders>
-  </Style>
-  <Style ss:ID="num">
-    <Alignment ss:Horizontal="Right"/>
-    <Font ss:Size="10"/>
-    <NumberFormat ss:Format="#,##0"/>
-    <Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#e5e7eb"/></Borders>
-  </Style>
-  <Style ss:ID="numBold">
-    <Alignment ss:Horizontal="Right"/>
-    <Font ss:Bold="1" ss:Size="10"/>
-    <NumberFormat ss:Format="#,##0"/>
-    <Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#e5e7eb"/></Borders>
-  </Style>
+  <Style ss:ID="title"><Alignment ss:Horizontal="Left"/><Font ss:Bold="1" ss:Size="14" ss:Color="#FFD600"/><Interior ss:Color="#0a0a0a" ss:Pattern="Solid"/></Style>
+  <Style ss:ID="subTitle"><Font ss:Size="10" ss:Color="#9ca3af"/><Interior ss:Color="#0a0a0a" ss:Pattern="Solid"/></Style>
+  <Style ss:ID="statLabel"><Font ss:Bold="1" ss:Size="9" ss:Color="#6b7280"/><Interior ss:Color="#1a1a1a" ss:Pattern="Solid"/></Style>
+  <Style ss:ID="statVal"><Font ss:Bold="1" ss:Size="13" ss:Color="#ffffff"/><Interior ss:Color="#1a1a1a" ss:Pattern="Solid"/><NumberFormat ss:Format="#,##0"/></Style>
+  <Style ss:ID="statGold"><Font ss:Bold="1" ss:Size="13" ss:Color="#FFD600"/><Interior ss:Color="#1a1a1a" ss:Pattern="Solid"/><NumberFormat ss:Format="#,##0"/></Style>
+  <Style ss:ID="hdr"><Alignment ss:Horizontal="Center"/><Font ss:Bold="1" ss:Size="10" ss:Color="#FFD600"/><Interior ss:Color="#0a0a0a" ss:Pattern="Solid"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#FFD600"/></Borders></Style>
+  <Style ss:ID="data"><Font ss:Size="10" ss:Color="#1a1a1a"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#e5e7eb"/></Borders></Style>
+  <Style ss:ID="num"><Alignment ss:Horizontal="Right"/><Font ss:Size="10"/><NumberFormat ss:Format="#,##0"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#e5e7eb"/></Borders></Style>
+  <Style ss:ID="numBold"><Alignment ss:Horizontal="Right"/><Font ss:Bold="1" ss:Size="10"/><NumberFormat ss:Format="#,##0"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#e5e7eb"/></Borders></Style>
 </Styles>
-<Worksheet ss:Name="Sales Report">
+<Worksheet ss:Name="${clientMode ? 'Client Settlement' : 'Sales Report'}">
 <Table ss:DefaultColumnWidth="90">
-  <Column ss:Width="80"/>  <!-- Date -->
-  <Column ss:Width="130"/> <!-- Buyer Name -->
-  <Column ss:Width="160"/> <!-- Email -->
-  <Column ss:Width="100"/> <!-- Phone -->
-  <Column ss:Width="150"/> <!-- Event -->
-  <Column ss:Width="90"/>  <!-- Status -->
-  <Column ss:Width="50"/>  <!-- Qty -->
-  <Column ss:Width="90"/>  <!-- Base -->
-  <Column ss:Width="80"/>  <!-- Svc Fee -->
-  <Column ss:Width="90"/>  <!-- Total -->
-  <Column ss:Width="120"/> <!-- Seats -->
-
-  <!-- ── Header ── -->
-  ${row(cell('FAISALABAD TIMES', 'String', 'title'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'))}
-  ${row(cell(`Ticket Sales Report — ${title}`, 'String', 'subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'))}
-  ${row(cell(`Generated: ${stamp} · ${purchases.length} records`, 'String', 'subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'), cell('','String','subTitle'))}
+  ${colDefs}
+  ${row(cell('FAISALABAD TIMES', 'String', 'title'))}
+  ${row(cell(`${clientMode ? 'Client Settlement Report (Service Fees Excluded)' : 'Full E-Ticket Financial Report'} — ${title}`, 'String', 'subTitle'))}
+  ${row(cell(`Generated: ${stamp} · ${purchases.length} orders`, 'String', 'subTitle'))}
   ${emptyRow(1)}
-
-  <!-- ── Summary ── -->
-  ${row(cell('TOTAL TICKETS','String','statLabel'), cell('UNIQUE BUYERS','String','statLabel'), cell('BASE REVENUE (PKR)','String','statLabel'), cell('SERVICE CHARGES (PKR)','String','statLabel'), cell('GROSS TOTAL (PKR)','String','statLabel'))}
-  ${row(cell(totTix,'Number','statVal'), cell(buyers,'Number','statVal'), cell(base,'Number','statVal'), cell(svcSum,'Number','statVal'), cell(gross,'Number','statGold'))}
+  ${summaryBlock}
   ${emptyRow(1)}
-
-  <!-- ── Column Headers ── -->
-  ${row(
-    cell('Date','String','hdr'), cell('Buyer Name','String','hdr'), cell('Email','String','hdr'),
-    cell('Phone','String','hdr'), cell('Event','String','hdr'), cell('Status','String','hdr'),
-    cell('Tickets','String','hdr'), cell('Base Amt','String','hdr'), cell('Svc Fee','String','hdr'),
-    cell('Total (PKR)','String','hdr'), cell('Seats','String','hdr'),
-  )}
-
-  <!-- ── Data rows ── -->
+  ${headerRow}
   ${dataRows}
-
 </Table>
 </Worksheet>
 </Workbook>`
@@ -683,8 +798,20 @@ export function exportPurchasesCSV(purchases, eventName, filename) {
   const url  = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href     = url
-  link.download = filename || `ticket-sales-${stamp}.xls`
+  link.download = filename || `${clientMode ? 'client-settlement' : 'ticket-sales'}-${stamp}.xls`
   document.body.appendChild(link); link.click(); document.body.removeChild(link)
   URL.revokeObjectURL(url)
 }
 
+
+export const listSessions = () => request('/sessions')
+export const endSession = id => request('/sessions/'+id+'/revoke',{method:'PATCH'})
+
+export const getAlertSettings=()=>request('/alerts')
+export const setAlertSettings=subscription=>request('/alerts',{method:'PUT',body:JSON.stringify({subscription})})
+export const orderNotes = id => request('/purchases/'+id+'/notes')
+export const addOrderNote = (id,body) => request('/purchases/'+id+'/notes',{method:'POST',body:JSON.stringify({body})})
+export const customerHistory = id => request('/purchases/'+id+'/history')
+export const undoApproval = (id,reviewedAt,reason) => request('/purchases/'+id+'/undo-approval',{method:'POST',body:JSON.stringify({reason,reviewedAt})})
+export const eventChecks = id => request('/events/'+id+'/checklist')
+export const setEventCheck = (id,item,done) => request('/events/'+id+'/checklist',{method:'PUT',body:JSON.stringify({item,done})})

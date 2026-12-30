@@ -20,6 +20,8 @@ function emptyForm() {
     categories:  [{ ...EMPTY_CAT }],
     discounts:   [],
     whatsapp_enabled:               true,
+    event_type:'', early_percent:'',early_limit:'',early_until:'',
+    dynamic_qr: false,
     direct_transfer_enabled:        false,
     direct_transfer_method:         '',
     direct_transfer_account_title:  '',
@@ -28,6 +30,8 @@ function emptyForm() {
     direct_transfer_hold_minutes:   '30',
     max_tickets_per_order:          '10',
     sales_close_at:                 '',
+    group_min_qty:                  '',
+    group_discount_percent:         '',
   }
 }
 
@@ -62,7 +66,7 @@ export default function EventForm() {
   // Promo codes & Waitlist (edit mode)
   const [promos,      setPromos]      = useState([])
   const [waitlist,    setWaitlist]    = useState([])
-  const [promoForm,   setPromoForm]   = useState({ code: '', discountType: 'percent', discountValue: '', maxUses: '', expiresAt: '' })
+  const [promoForm,   setPromoForm]   = useState({ code: '', discountType: 'percent', discountValue: '', maxUses: '', minQuantity: '1', expiresAt: '' })
   const [promoSaving, setPromoSaving] = useState(false)
   const [uploadingArt, setUploadingArt] = useState(false)
 
@@ -121,30 +125,30 @@ export default function EventForm() {
       .then(events => {
         const event = events.find(e => e.id === id)
         if (!event) throw new Error('Event not found')
-        const dt   = new Date(event.date)
+        const dt   = new Date(Date.parse(event.date)+18000000)
         const date = dt.toISOString().slice(0, 10)
-        const time = dt.toTimeString().slice(0, 5)
-        setCalYear(dt.getFullYear())
-        setCalMonth(dt.getMonth())
+        const time = dt.toISOString().slice(11,16)
+        setCalYear(dt.getUTCFullYear())
+        setCalMonth(dt.getUTCMonth())
         // Sync start time picker selects
-        let h = dt.getHours()
+        let h = dt.getUTCHours()
         const ampm = h >= 12 ? 'PM' : 'AM'
         if (h > 12) h -= 12
         if (h === 0) h = 12
         setTimeH(String(h).padStart(2,'00'))
-        setTimeM(String(dt.getMinutes()).padStart(2,'00'))
+        setTimeM(String(dt.getUTCMinutes()).padStart(2,'00'))
         setTimeP(ampm)
         // Sync end time picker selects
         let end_time = ''
         if (event.end_time) {
-          const edt = new Date(event.end_time)
-          end_time = edt.toTimeString().slice(0, 5)
-          let eh = edt.getHours()
+          const edt = new Date(Date.parse(event.end_time)+18000000)
+          end_time = edt.toISOString().slice(11,16)
+          let eh = edt.getUTCHours()
           const eampm = eh >= 12 ? 'PM' : 'AM'
           if (eh > 12) eh -= 12
           if (eh === 0) eh = 12
           setEndTimeH(String(eh).padStart(2,'00'))
-          setEndTimeM(String(edt.getMinutes()).padStart(2,'00'))
+          setEndTimeM(String(edt.getUTCMinutes()).padStart(2,'00'))
           setEndTimeP(eampm)
         }
         setForm({
@@ -169,6 +173,9 @@ export default function EventForm() {
             : [{ ...EMPTY_CAT }],
           discounts: (event.discounts || []).map(d => ({ ...d, value: String(d.value) })),
           whatsapp_enabled:               event.whatsapp_enabled ?? true,
+          event_type:event.event_type||'',early_percent:event.early_percent||'',early_limit:event.early_limit||'',
+          early_until:event.early_until?new Date(Date.parse(event.early_until)+18000000).toISOString().slice(0,16):'',
+          dynamic_qr: !!event.dynamic_qr,
           direct_transfer_enabled:        event.direct_transfer_enabled ?? false,
           direct_transfer_method:         event.direct_transfer_method || '',
           direct_transfer_account_title:  event.direct_transfer_account_title || '',
@@ -252,6 +259,7 @@ export default function EventForm() {
       discountType:  promoForm.discountType,
       discountValue: Number(promoForm.discountValue),
       maxUses:       promoForm.maxUses ? Number(promoForm.maxUses) : null,
+      minQuantity:   promoForm.minQuantity ? Math.max(1, Number(promoForm.minQuantity)) : 1,
       expiresAt:     promoForm.expiresAt || null,
     }
     if (!isEdit) {
@@ -351,7 +359,7 @@ export default function EventForm() {
     return `${h}:${mStr} ${ampm}`
   }
 
-  // ── Image upload (5 MB max -> Supabase Storage public URL) ──
+  // ── Image upload (5 MB max, optimized WebP/JPEG -> Supabase Storage) ──
   async function handleImageFile(file) {
     if (!file || !file.type.startsWith('image/')) return
     if (file.size > 5 * 1024 * 1024) {
@@ -361,8 +369,24 @@ export default function EventForm() {
     setError(null)
     setUploadingArt(true)
     try {
-      const { url } = await uploadEventArtwork(file)
-      setForm(f => ({ ...f, image_file: file, image_url: url }))
+      let uploadFile = file
+      if (file.size > 300 * 1024 && window.createImageBitmap) {
+        try {
+          const bmp = await createImageBitmap(file)
+          const scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height))
+          const canvas = document.createElement('canvas')
+          canvas.width = Math.round(bmp.width * scale)
+          canvas.height = Math.round(bmp.height * scale)
+          canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height)
+          bmp.close()
+          const webpBlob = await new Promise(r => canvas.toBlob(r, 'image/webp', 0.82))
+          if (webpBlob && webpBlob.size < file.size) {
+            uploadFile = new File([webpBlob], 'banner.webp', { type: 'image/webp' })
+          }
+        } catch {}
+      }
+      const { url } = await uploadEventArtwork(uploadFile)
+      setForm(f => ({ ...f, image_file: uploadFile, image_url: url }))
     } catch (err) {
       setError(`Artwork upload failed: ${err.message}`)
     } finally {
@@ -417,8 +441,8 @@ export default function EventForm() {
     const validationError = validate()
     if (validationError) return setError(validationError)
     setError(null); setSaving(true)
-    const datetime    = new Date(`${form.date}T${form.time}:00`).toISOString()
-    const end_datetime = form.end_time ? new Date(`${form.date}T${form.end_time}:00`).toISOString() : null
+    const datetime    = new Date(`${form.date}T${form.time}:00+05:00`).toISOString()
+    const end_datetime = form.end_time ? new Date(`${form.date}T${form.end_time}:00+05:00`).toISOString() : null
     const payload = {
       name:        form.name.trim(),
       description: form.description.trim() || null,
@@ -443,6 +467,10 @@ export default function EventForm() {
         value: Number(d.value),
       })),
       whatsapp_enabled:               Boolean(form.whatsapp_enabled),
+      event_type:form.event_type,early_percent:Number(form.early_percent||0),
+      early_limit:form.early_limit?Number(form.early_limit):null,
+      early_until:form.early_until?new Date(form.early_until.slice(0,16)+':00+05:00').toISOString():null,
+      dynamic_qr: !!form.dynamic_qr,
       direct_transfer_enabled:        Boolean(form.direct_transfer_enabled),
       direct_transfer_method:         form.direct_transfer_method.trim(),
       direct_transfer_account_title:  form.direct_transfer_account_title.trim(),
@@ -451,6 +479,8 @@ export default function EventForm() {
       direct_transfer_hold_minutes:   Number(form.direct_transfer_hold_minutes || 30),
       max_tickets_per_order:          Number(form.max_tickets_per_order || 10),
       sales_close_at:                 form.sales_close_at ? new Date(form.sales_close_at).toISOString() : null,
+      group_min_qty:                  Number(form.group_min_qty || 0),
+      group_discount_percent:         Number(form.group_discount_percent || 0),
       ...(!isEdit && promos.length > 0 ? {
         promos: promos.map(p => ({
           code:          p.code,
@@ -486,7 +516,7 @@ export default function EventForm() {
   )
 
   return (
-    <div style={{ padding:'36px 40px', maxWidth:'880px' }}>
+    <div className="admin-form-page" style={{ padding:'36px 40px', maxWidth:'880px' }}>
 
       {/* ── Page header ── */}
       <div style={{ marginBottom:'36px' }}>
@@ -605,7 +635,7 @@ export default function EventForm() {
 
         {/* ── DATE & VENUE ── */}
         <Section title="DATE & VENUE">
-          <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'16px' }}>
+          <div className="compact-fields" style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'16px' }}>
 
             <Field label="Date *">
               <button ref={calBtnRef} type="button" onClick={openCal} style={{
@@ -705,6 +735,18 @@ export default function EventForm() {
         </Section>
 
         {/* ── SEAT CATEGORIES ── */}
+        <Section title="DISCOVERY & EARLY BIRD">
+          <label>Event category
+            <input className="input" placeholder="e.g. Concert" maxLength={50} list="genres" value={form.event_type} onChange={e=>setForm({...form,event_type:e.target.value})}/>
+            <datalist id="genres">{['Concert','Comedy','Workshop','Festival','Sports','Business','Family','Exhibition'].map(g=><option key={g}>{g}</option>)}</datalist>
+          </label>
+          <p style={{margin:'20px 0 12px',lineHeight:1.6,color:'var(--gray-light)'}}>Early bird applies before discounts and promo codes. Set a deadline, a quota per ticket type, or both. Leave the percentage blank to switch off.</p>
+          <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(100%,180px),1fr))',gap:12}}>
+          {[['early_percent','Discount (%)'],['early_limit','First tickets per type'],['early_until','Ends at (PKT)']].map(([k,title])=><label key={k}>{title}
+            <input className="input" type={k==='early_until'?'datetime-local':'number'} min={k==='early_until'?undefined:1} max={k==='early_percent'?100:undefined} value={form[k]} onChange={e=>setForm({...form,[k]:e.target.value})}/>
+          </label>)}</div>
+          {Number(form.early_percent)>0&&<small style={{display:'block',marginTop:14,color:'var(--gold)'}}>Pending WhatsApp orders also use quota. Remove abandoned orders to release it.</small>}
+        </Section>
         <Section title="SEAT CATEGORIES">
           <div style={{ display:'flex', flexDirection:'column', gap:'12px' }}>
             {form.categories.map((cat, i) => (
@@ -846,6 +888,10 @@ export default function EventForm() {
             </div>
           </label>
 
+          <label style={{display:'block',marginBottom:22,lineHeight:1.5}}>
+            <input type="checkbox" checked={form.dynamic_qr} onChange={e=>setForm({...form,dynamic_qr:e.target.checked})}/> Live QR for new online tickets
+            <small style={{display:'block',color:'var(--gold)'}}>Requires email and internet at entry. PDFs are receipts only. Existing, manual and PR tickets stay unchanged.</small>
+          </label>
           <label style={{ display:'flex', alignItems:'center', gap:'14px', cursor:'pointer', marginBottom: form.direct_transfer_enabled ? '18px' : '0' }}>
             <div onClick={() => setForm(f => ({ ...f, direct_transfer_enabled: !f.direct_transfer_enabled }))} style={{
               width:'46px', height:'26px', borderRadius:'20px',
@@ -872,7 +918,7 @@ export default function EventForm() {
 
           {form.direct_transfer_enabled && (
             <div style={{ display:'grid', gap:'14px', paddingTop:'4px' }}>
-              <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'12px' }}>
+              <div className="compact-fields" style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'12px' }}>
                 <Field label="Receiving Method *">
                   <input className="input" name="direct_transfer_method" value={form.direct_transfer_method} onChange={handleField} placeholder="e.g. Meezan Bank / SadaPay / JazzCash" />
                 </Field>
@@ -892,12 +938,20 @@ export default function EventForm() {
             </div>
           )}
 
-          <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'12px', marginTop:'16px', paddingTop:'16px', borderTop:'1px solid rgba(255,255,255,0.06)' }}>
+          <div className="compact-fields" style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'12px', marginTop:'16px', paddingTop:'16px', borderTop:'1px solid rgba(255,255,255,0.06)' }}>
             <Field label="Max Tickets Per Order (1–50)">
               <input className="input" name="max_tickets_per_order" type="number" min="1" max="50" value={form.max_tickets_per_order} onChange={handleField} placeholder="10" />
             </Field>
             <Field label="Ticket Sales Close Time (Optional)">
               <input className="input" name="sales_close_at" type="datetime-local" value={form.sales_close_at} onChange={handleField} />
+            </Field>
+          </div>
+          <div className="compact-fields" style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'12px', marginTop:'12px' }}>
+            <Field label="Group Auto-Discount Min Qty (Optional)">
+              <input className="input" name="group_min_qty" type="number" min="0" max="50" value={form.group_min_qty} onChange={handleField} placeholder="e.g. 4" />
+            </Field>
+            <Field label="Group Auto-Discount % (Optional)">
+              <input className="input" name="group_discount_percent" type="number" min="0" max="100" value={form.group_discount_percent} onChange={handleField} placeholder="e.g. 10" />
             </Field>
           </div>
         </Section>
@@ -923,6 +977,10 @@ export default function EventForm() {
               <div>
                 <label style={catLabelStyle}>Max Uses</label>
                 <input className="input" type="number" min="1" placeholder="Unlimited" value={promoForm.maxUses} onChange={e => setPromoForm(p => ({ ...p, maxUses: e.target.value }))} />
+              </div>
+              <div>
+                <label style={catLabelStyle}>Min Tickets</label>
+                <input className="input" type="number" min="1" placeholder="1" value={promoForm.minQuantity} onChange={e => setPromoForm(p => ({ ...p, minQuantity: e.target.value }))} />
               </div>
               <div>
                 <label style={catLabelStyle}>Expiry Date</label>
@@ -1368,7 +1426,7 @@ function CategoryRow({ cat, index, total, onChange, onRemove, onMove }) {
           )}
         </div>
       </div>
-      <div style={{ display:'grid', gridTemplateColumns:'2fr 1fr 1fr 1fr', gap:'12px' }}>
+      <div className="compact-fields" style={{ display:'grid', gridTemplateColumns:'2fr 1fr 1fr 1fr', gap:'12px' }}>
         <div>
           <label style={catLabelStyle}>Category Name *</label>
           <input className="input" name="name"
@@ -1395,6 +1453,60 @@ function CategoryRow({ cat, index, total, onChange, onRemove, onMove }) {
             title={hasSales ? `Minimum ${cat.sold_seats} (already sold). You can increase seats anytime.` : ''} />
         </div>
       </div>
+      <div style={{ display:'flex', flexWrap:'wrap', gap:'12px', alignItems:'center', marginTop:'10px', paddingTop:'10px', borderTop:'1px solid rgba(255,255,255,0.06)' }}>
+        <label style={{ display:'flex', alignItems:'center', gap:'6px', fontSize:'12px', color:'var(--gray-light)', cursor:'pointer' }}>
+          <input
+            type="checkbox"
+            checked={Boolean(cat.is_hidden)}
+            onChange={e => onChange(index, { target: { name: 'is_hidden', value: e.target.checked } })}
+          />
+          Hidden / Invite-Only Tier (?unlock=code)
+        </label>
+        {cat.is_hidden && (
+          <input
+            className="input"
+            name="unlock_code"
+            placeholder="Unlock code (e.g. VIPDROP)"
+            value={cat.unlock_code || ''}
+            onChange={e => onChange(index, e)}
+            style={{ width:'210px', padding:'6px 10px', fontSize:'12px' }}
+          />
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            const next = [...(cat.price_phases || []), { label: `Phase ${(cat.price_phases?.length || 0) + 1}`, price: cat.price || '', until: '' }]
+            onChange(index, { target: { name: 'price_phases', value: next } })
+          }}
+          style={{ marginLeft:'auto', background:'rgba(255,255,255,0.06)', border:'1px solid rgba(255,255,255,0.12)', color:'var(--gray-light)', fontSize:'11px', padding:'5px 10px', borderRadius:'6px', cursor:'pointer' }}
+        >
+          + Add Price Phase
+        </button>
+      </div>
+      {Array.isArray(cat.price_phases) && cat.price_phases.length > 0 && (
+        <div style={{ marginTop:'10px', display:'grid', gap:'8px' }}>
+          {cat.price_phases.map((ph, pi) => (
+            <div className="compact-fields" key={pi} style={{ display:'grid', gridTemplateColumns:'1fr 110px 1fr auto', gap:'8px', alignItems:'center' }}>
+              <input className="input" placeholder="Phase label" value={ph.label || ''} onChange={e => {
+                const next = cat.price_phases.map((x, xi) => xi === pi ? { ...x, label: e.target.value } : x)
+                onChange(index, { target: { name: 'price_phases', value: next } })
+              }} style={{ padding:'6px 10px', fontSize:'12px' }} />
+              <input className="input" type="number" min="0" placeholder="PKR" value={ph.price ?? ''} onChange={e => {
+                const next = cat.price_phases.map((x, xi) => xi === pi ? { ...x, price: Number(e.target.value) } : x)
+                onChange(index, { target: { name: 'price_phases', value: next } })
+              }} style={{ padding:'6px 10px', fontSize:'12px' }} />
+              <input className="input" type="datetime-local" value={ph.until || ''} onChange={e => {
+                const next = cat.price_phases.map((x, xi) => xi === pi ? { ...x, until: e.target.value } : x)
+                onChange(index, { target: { name: 'price_phases', value: next } })
+              }} style={{ padding:'6px 10px', fontSize:'12px' }} />
+              <button type="button" onClick={() => {
+                const next = cat.price_phases.filter((_, xi) => xi !== pi)
+                onChange(index, { target: { name: 'price_phases', value: next } })
+              }} style={{ background:'transparent', border:'1px solid rgba(239,68,68,0.35)', color:'#f87171', borderRadius:'6px', padding:'6px 9px', cursor:'pointer', fontSize:'11px' }}>✕</button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

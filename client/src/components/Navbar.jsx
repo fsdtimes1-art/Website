@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 
 const links = [
+  { label:'My Tickets',path:'/my-tickets' },
   { label: 'Portfolio', path: '/portfolio' },
   { label: 'Book a Meeting', path: '/book-meeting' },
 ]
