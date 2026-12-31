@@ -29,6 +29,20 @@ async function main(){
  insert into promo_codes(id,event_id,code,discount_type,discount_value,max_uses) values(${d},${e},'SAVE','flat',10,1);
  insert into physical_tickets(id,event_id,seat_category_id,status,serial_code,qr_token) values(${t},${e},${c},'inactive','PT-1','physical');
  `)
+ const packageMigration=read('20261231_group_packages')
+ await run(packageMigration); await run(packageMigration)
+ await run("begin; update seat_categories set people_per_package=5,total_seats=100,price=6000,fee_discount=20; update events set early_percent=20,early_limit=3")
+ const groupInsert=(qty,fee)=>"insert into purchases(id,category_id,event_id,quantity,managed_checkout,status,people_per_package,fee_per_person,early_units,early_saving) values("+p+","+c+","+e+","+qty+",true,'awaiting_transfer',5,"+fee+",3,720)"
+ await run("savepoint bad")
+ await assert.rejects(run(groupInsert(1,200)),/complete packages/)
+ await run("rollback to bad")
+ await assert.rejects(run(groupInsert(5,220)),/Service fee changed/)
+ await run("rollback to bad")
+ await run(groupInsert(5,200))
+ assert.equal(await val('select sold_seats from seat_categories'),5)
+ await run("update purchases set status='expired'")
+ assert.equal(await val('select sold_seats from seat_categories'),0)
+ await run('rollback')
  const order=id=>`insert into purchases(id,event_id,category_id,quantity,status,managed_checkout,promo_code,claimed_promo_id) values(${id},${e},${c},1,'awaiting_transfer',true,'SAVE',${d})`
  await run("update events set early_percent=20,early_limit=1")
  const early=id=>order(id).replace('promo_code,claimed_promo_id','early_units,early_saving').replace(/'SAVE',.*$/, '1,150)')

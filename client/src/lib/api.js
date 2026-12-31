@@ -73,7 +73,7 @@ export async function getPortfolio() {
 export async function createCheckout({
   eventId,
   categoryId,
-  quantity, expectedSubtotal,
+  quantity, expectedSubtotal, expectedFee,
   buyerName,
   buyerEmail,
   buyerPhone,
@@ -84,7 +84,7 @@ export async function createCheckout({
     body: JSON.stringify({
       eventId,
       categoryId,
-      quantity, expectedSubtotal,
+      quantity, expectedSubtotal, expectedFee,
       buyerName,
       buyerEmail,
       buyerPhone,
@@ -98,7 +98,7 @@ export async function createCheckout({
 export async function createWhatsappOrder({
   eventId,
   categoryId,
-  quantity, expectedSubtotal,
+  quantity, expectedSubtotal, expectedFee,
   buyerName,
   buyerEmail,
   buyerPhone,
@@ -110,7 +110,7 @@ export async function createWhatsappOrder({
     body: JSON.stringify({
       eventId,
       categoryId,
-      quantity, expectedSubtotal,
+      quantity, expectedSubtotal, expectedFee,
       buyerName,
       buyerEmail,
       buyerPhone,
@@ -130,7 +130,7 @@ export async function getPaymentSession(sessionId) {
 export async function reserveDirectTransfer({
   eventId,
   categoryId,
-  quantity, expectedSubtotal,
+  quantity, expectedSubtotal, expectedFee,
   buyerName,
   buyerEmail,
   buyerPhone,
@@ -142,7 +142,7 @@ export async function reserveDirectTransfer({
     body: JSON.stringify({
       eventId,
       categoryId,
-      quantity, expectedSubtotal,
+      quantity, expectedSubtotal, expectedFee,
       buyerName,
       buyerEmail,
       buyerPhone,
@@ -170,7 +170,7 @@ export async function joinEventWaitlist({ eventId, categoryId, name, email, phon
 export async function claimFreeOrder({
   eventId,
   categoryId,
-  quantity, expectedSubtotal,
+  quantity, expectedSubtotal, expectedFee,
   buyerName,
   buyerEmail,
   buyerPhone,
@@ -182,7 +182,7 @@ export async function claimFreeOrder({
     body: JSON.stringify({
       eventId,
       categoryId,
-      quantity, expectedSubtotal,
+      quantity, expectedSubtotal, expectedFee,
       buyerName,
       buyerEmail,
       buyerPhone,
@@ -250,7 +250,7 @@ export function getFeesTotal(serviceFee = DEFAULT_SERVICE_FEE, quantity = 1) {
   const feePerCategoryUnit = Number.isFinite(configuredFee) && configuredFee >= 0
     ? configuredFee
     : DEFAULT_SERVICE_FEE
-  return feePerCategoryUnit * Number(quantity)
+  return Math.round(feePerCategoryUnit * Number(quantity)*100)/100
 }
 
 export function computeDiscountAmount(subtotal, discounts = [], event = null, quantity = 1) {

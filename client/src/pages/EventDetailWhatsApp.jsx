@@ -1,5 +1,5 @@
 import EventLinks from '../components/EventLinks'
-import {activeOffer,earlySubtotal,ticketPrice} from '../lib/pricing'
+import {activeOffer,earlySubtotal,ticketPrice,peoplePerPackage,feePerPerson} from '../lib/pricing'
 /**
  * WhatsApp ticket-flow page — enhanced with SEO, confetti, share, countdown, order ref.
  */
@@ -29,18 +29,29 @@ function TicketPicker({ categories = [], maxPerOrder = 10, selection, onSelectio
   const selected = selection.category
   const quantity = selection.quantity
   const available = selected ? Number(selected.total_seats) - Number(selected.sold_seats) : 0
-  const maxQty = Math.min(Math.max(available, 1), Math.max(1, Number(maxPerOrder || 10)))
+  const size=peoplePerPackage(selected)
+  const maxQty=Math.floor(Math.min(available,Number(maxPerOrder||10),50)/size)*size
 
   return <div className="flow-ticket-list">
     {categories.map(category => {
       const remaining = Number(category.total_seats) - Number(category.sold_seats)
-      const soldOut = remaining <= 0
+      const group=peoplePerPackage(category)
+      const soldOut = remaining < group || group>Number(maxPerOrder||10)
       const active = selected?.id === category.id
-      return <button key={category.id} className={`flow-ticket-row ${active ? 'is-selected' : ''} ${soldOut ? 'is-sold' : ''}`} disabled={soldOut} onClick={() => onSelectionChange({ category, quantity: active ? quantity : 1 })}>
-        <span className="flow-ticket-radio" aria-hidden="true"><i /></span><span className="flow-ticket-copy"><strong>{category.name}</strong>{soldOut && <small>Sold out</small>}</span><span className="flow-ticket-price">PKR {ticketPrice(category).toLocaleString()}<small>{activeOffer(category)?<><s>PKR {Number(category.price).toLocaleString()}</s> · Early bird</>:'per ticket'}</small></span>
+      return <button key={category.id} className={`flow-ticket-row ${active ? 'is-selected' : ''} ${soldOut ? 'is-sold' : ''}`} disabled={soldOut} onClick={() => onSelectionChange({ category, quantity: active ? quantity : group })}>
+        <span className="flow-ticket-radio" aria-hidden="true"><i /></span><span className="flow-ticket-copy"><strong>{category.name}</strong>{group>1 && <small>{group} individual QR tickets per package</small>}{soldOut && <small>Sold out</small>}</span><span className="flow-ticket-price">PKR {ticketPrice(category).toLocaleString()}<small>{activeOffer(category)?<><s>PKR {Number(category.price).toLocaleString()}</s> · {activeOffer(category).label||'Early bird'}</>:group>1?'per package':'per ticket'}</small></span>
       </button>
     })}
-    {selected && <div className="flow-quantity"><div><p>Quantity</p><span>{maxQty < maxPerOrder ? `Maximum ${maxQty} tickets available` : `Maximum ${maxQty} tickets per order`}</span></div><div className="flow-stepper"><button disabled={quantity <= 1} onClick={() => onSelectionChange({ category: selected, quantity: quantity - 1 })}>−</button><b>{quantity}</b><button disabled={quantity >= maxQty} onClick={() => onSelectionChange({ category: selected, quantity: quantity + 1 })}>+</button></div></div>}
+    {selected && <div className="flow-quantity">
+      <div><p>{size>1?'Packages':'Quantity'}</p>
+        <span>{size>1?quantity+' people · '+quantity+' QR tickets · Max '+maxQty/size+' packages':'Maximum '+maxQty+' tickets'}</span>
+      </div>
+      <div className="flow-stepper">
+        <button aria-label="Decrease quantity" disabled={quantity<=size} onClick={()=>onSelectionChange({category:selected,quantity:quantity-size})}>−</button>
+        <b>{quantity/size}</b>
+        <button aria-label="Increase quantity" disabled={quantity>=maxQty} onClick={()=>onSelectionChange({category:selected,quantity:quantity+size})}>+</button>
+      </div>
+    </div>}
   </div>
 }
 
@@ -120,7 +131,7 @@ export default function EventDetailWhatsApp() {
       if (urlPromo) {
         const code = urlPromo.trim().toUpperCase()
         setPromoInput(code)
-        validatePromoCode({ eventId: ev.id, categoryId: ev.seat_categories?.[0]?.id, quantity: 1, code })
+        validatePromoCode({ eventId: ev.id, categoryId: ev.seat_categories?.[0]?.id, quantity: peoplePerPackage(ev.seat_categories?.[0]), code })
           .then(res => { if (res?.valid) setAppliedPromo(res) })
           .catch(() => {})
       }
@@ -201,7 +212,7 @@ export default function EventDetailWhatsApp() {
         items: [{
           item_id: next.category.id,
           item_name: next.category.name,
-          price: Number(next.category.price || 0),
+          price: Number(next.category.price || 0)/peoplePerPackage(next.category),
           quantity: Number(next.quantity || 1),
         }],
       })
@@ -232,7 +243,9 @@ export default function EventDetailWhatsApp() {
     try{
       const updated=await getEvent(id)
       setEvent(updated)
-      setSelection(prev=>({...prev,category:updated.seat_categories.find(c=>c.id===prev.category?.id)||null}))
+      const category=updated.seat_categories.find(c=>c.id===selection.category?.id)
+      if(!category || peoplePerPackage(category)!==peoplePerPackage(selection.category)) handleSelectionChange({category:null,quantity:1})
+      else setSelection(prev=>({...prev,category}))
       setFormError('Ticket pricing changed. Please check the updated total before continuing.')
     }catch{ /* Keep the original refresh message. */ }
   }
@@ -249,7 +262,7 @@ export default function EventDetailWhatsApp() {
       const { purchaseId, totalAmount, promoDiscount } = await createWhatsappOrder({
         eventId: event.id,
         categoryId: selection.category.id,
-        quantity: selection.quantity, expectedSubtotal:earlySubtotal(selection.category,selection.quantity).subtotal,
+        quantity: selection.quantity, expectedFee:totalsForSelection.fees, expectedSubtotal:earlySubtotal(selection.category,selection.quantity).subtotal,
         buyerName: form.name.trim(),
         buyerEmail: form.email.trim(),
         buyerPhone: form.phone.trim(),
@@ -265,11 +278,11 @@ export default function EventDetailWhatsApp() {
         items: [{
           item_id: selection.category.id,
           item_name: `${event.name} — ${selection.category.name}`,
-          price: Number(selection.category.price || 0),
+          price: Number(selection.category.price || 0)/peoplePerPackage(selection.category),
           quantity: Number(selection.quantity || 1),
         }],
       })
-      const totals = getOrderTotals(selection.category.price, selection.quantity, event.discounts || [], selection.category.service_fee,earlySubtotal(selection.category,selection.quantity).subtotal, event)
+      const totals = getOrderTotals(selection.category.price, selection.quantity, event.discounts || [], feePerPerson(selection.category),earlySubtotal(selection.category,selection.quantity).subtotal, event)
       const discountLines = (event.discounts || []).map(discount => {
         const amount = discount.type === 'percent' ? totals.subtotal * Number(discount.value) / 100 : Number(discount.value)
         return `*${discount.label}${discount.type === 'percent' ? ` (-${discount.value}%)` : ''}:* − PKR ${amount.toLocaleString()}`
@@ -315,7 +328,7 @@ export default function EventDetailWhatsApp() {
       const res = await reserveDirectTransfer({
         eventId: event.id,
         categoryId: selection.category.id,
-        quantity: selection.quantity, expectedSubtotal:earlySubtotal(selection.category,selection.quantity).subtotal,
+        quantity: selection.quantity, expectedFee:totalsForSelection.fees, expectedSubtotal:earlySubtotal(selection.category,selection.quantity).subtotal,
         buyerName: form.name.trim(),
         buyerEmail: form.email.trim(),
         buyerPhone: form.phone.trim(),
@@ -331,7 +344,7 @@ export default function EventDetailWhatsApp() {
         items: [{
           item_id: selection.category.id,
           item_name: `${event.name} — ${selection.category.name}`,
-          price: Number(selection.category.price || 0),
+          price: Number(selection.category.price || 0)/peoplePerPackage(selection.category),
           quantity: Number(selection.quantity || 1),
         }],
       })
@@ -355,7 +368,7 @@ export default function EventDetailWhatsApp() {
       const res = await claimFreeOrder({
         eventId: event.id,
         categoryId: selection.category.id,
-        quantity: selection.quantity, expectedSubtotal:earlySubtotal(selection.category,selection.quantity).subtotal,
+        quantity: selection.quantity, expectedFee:totalsForSelection.fees, expectedSubtotal:earlySubtotal(selection.category,selection.quantity).subtotal,
         buyerName: form.name.trim(),
         buyerEmail: form.email.trim(),
         buyerPhone: form.phone.trim(),
@@ -494,7 +507,8 @@ export default function EventDetailWhatsApp() {
   const startTime = Number.isNaN(eventDate.getTime()) ? '' : eventDate.toLocaleTimeString('en-PK', { timeZone:'Asia/Karachi', hour: '2-digit', minute: '2-digit' })
   const endTime = event.end_time ? new Date(event.end_time).toLocaleTimeString('en-PK', { timeZone:'Asia/Karachi', hour: '2-digit', minute: '2-digit' }) : ''
   const time = startTime && endTime ? `${startTime} – ${endTime}` : startTime
-  const totals = selection.category ? getOrderTotals(selection.category.price, selection.quantity, event.discounts || [], selection.category.service_fee,earlySubtotal(selection.category,selection.quantity).subtotal, event) : null
+  const totals = selection.category ? getOrderTotals(selection.category.price, selection.quantity, event.discounts || [], feePerPerson(selection.category),earlySubtotal(selection.category,selection.quantity).subtotal, event) : null
+  const totalsForSelection=totals
   const promoDiscount = appliedPromo && totals
     ? (appliedPromo.discountType === 'percent'
         ? Math.min(Math.round(Math.max(totals.subtotal - totals.discountAmount, 0) * appliedPromo.discountValue / 100), Math.max(totals.subtotal - totals.discountAmount, 0))
@@ -503,7 +517,7 @@ export default function EventDetailWhatsApp() {
   const early=selection.category&&earlySubtotal(selection.category,selection.quantity)
   const orderTotal = totals ? Math.max(totals.total - promoDiscount, 0) : 0
   const salesClosed = Boolean(event.sales_close_at && new Date(event.sales_close_at).getTime() <= Date.now())
-  const soldOutCategories = (event.seat_categories || []).filter(c => Number(c.total_seats) - Number(c.sold_seats) <= 0)
+  const soldOutCategories = (event.seat_categories || []).filter(c => Number(c.total_seats) - Number(c.sold_seats) < peoplePerPackage(c))
   const countdown = getCountdown(event.date)
 
   return <main className="flow-page"><style>{ticketFlowCss}</style>
@@ -766,7 +780,7 @@ export default function EventDetailWhatsApp() {
         <p>Send the prepared message. After payment is confirmed, your ticket will be delivered to the email address you entered.</p>
         <button onClick={() => { setSubmitted(false); setOrderId(null); setSelection({ category: null, quantity: 1 }); setForm({ name: '', email: '', phone: '' }); setExtraNames([]) }}>Start a new order</button>
       </div> : <div className="flow-cart-body">
-        <div className="flow-step">1. Ticket choice <b>{selection.category ? `${selection.quantity} × ${selection.category.name}` : 'Not selected'}</b></div>
+        <div className="flow-step">1. Ticket choice <b>{selection.category ? `${selection.quantity/peoplePerPackage(selection.category)} × ${selection.category.name}` : 'Not selected'}</b></div>
         <Field label="Full name *" name="name" value={form.name} onChange={event => setForm(current => ({ ...current, name: event.target.value }))} placeholder="e.g. Ahmed Khan" />
         <Field label="Email *" name="email" type="email" value={form.email} onChange={event => setForm(current => ({ ...current, email: event.target.value }))} placeholder="E-tickets sent here" />
         <Field label="Phone" name="phone" type="tel" value={form.phone} onChange={event => setForm(current => ({ ...current, phone: event.target.value }))} placeholder="+92 300 000 0000" />
@@ -796,7 +810,7 @@ export default function EventDetailWhatsApp() {
         )}
         {early?.units>0&&<div style={{color:'#67e8f9',fontSize:13,lineHeight:1.6}}>Early bird · {early.units} of {selection.quantity} discounted · Save PKR {early.saving.toLocaleString()}
           {activeOffer(selection.category)?.until&&<div>Ends {new Date(selection.category.early_offer.until).toLocaleString('en-PK',{timeZone:'Asia/Karachi'})} PKT</div>}</div>}
-        <div className="flow-total">{totals ? <><div><span>{selection.quantity} × {selection.category.name}</span><b>PKR {totals.subtotal.toLocaleString()}</b></div>{totals.discountAmount > 0 && <div><span>Discount</span><b>− PKR {totals.discountAmount.toLocaleString()}</b></div>}{promoDiscount > 0 && <div><span>Promo ({appliedPromo.code})</span><b>− PKR {promoDiscount.toLocaleString()}</b></div>}<div><span>Service fee</span><b>PKR {totals.fees.toLocaleString()}</b></div><div className="flow-grand"><span>Total due</span><strong>PKR {orderTotal.toLocaleString()}</strong></div></> : <p>Select a ticket type to see your total.</p>}</div>
+        <div className="flow-total">{totals ? <><div><span>{selection.quantity/peoplePerPackage(selection.category)} × {selection.category.name}</span><b>PKR {totals.subtotal.toLocaleString()}</b></div>{totals.discountAmount > 0 && <div><span>Discount</span><b>− PKR {totals.discountAmount.toLocaleString()}</b></div>}{promoDiscount > 0 && <div><span>Promo ({appliedPromo.code})</span><b>− PKR {promoDiscount.toLocaleString()}</b></div>}{Number(selection.category.fee_discount)>0 && <small>Fee discount applied · PKR {selection.category.fee_discount} off per person</small>}<div><span>Service fee · {selection.quantity} × PKR {feePerPerson(selection.category)}</span><b>PKR {totals.fees.toLocaleString()}</b></div><div className="flow-grand"><span>Total due</span><strong>PKR {orderTotal.toLocaleString()}</strong></div></> : <p>Select a ticket type to see your total.</p>}</div>
         {formError && <p className="flow-error">{formError}</p>}
         {salesClosed ? (
           <div style={{ background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.45)', borderRadius: '8px', padding: '12px', color: '#fca5a5', fontSize: '12px', textAlign: 'center', fontWeight: '700' }}>

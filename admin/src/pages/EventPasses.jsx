@@ -1,3 +1,5 @@
+import {isCurrentEvent} from '../lib/eventDates.mjs'
+import EventSelect from '../components/EventSelect'
 import { useEffect, useState, useRef } from 'react'
 import { getAdminEvents, generateEventPassFile } from '../lib/api'
 
@@ -56,7 +58,7 @@ export default function EventPasses() {
     getAdminEvents()
       .then((list) => {
         setEvents(list || [])
-        if (list?.length > 0) setEventName(list[0].name)
+        setEventName(list?.find(e=>isCurrentEvent(e))?.name||'')
       })
       .catch(console.error)
   }, [])
@@ -252,17 +254,12 @@ export default function EventPasses() {
             <div className="compact-fields" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
               <div>
                 <label style={labelStyle}>Event</label>
-                <select
+                <EventSelect events={events} placeholder="Other / Custom" byName
                   className="input"
                   value={eventName}
-                  onChange={e => setEventName(e.target.value)}
+                  onValue={next => setEventName(next)}
                   style={{ width: '100%' }}
-                >
-                  {events.map(ev => (
-                    <option key={ev.id} value={ev.name}>{ev.name}</option>
-                  ))}
-                  <option value="">Other / Custom</option>
-                </select>
+                 />
               </div>
               <div>
                 <label style={labelStyle}>Pass Serial ID</label>

@@ -673,7 +673,7 @@ export function exportPurchasesCSV(purchases, eventName, filename, { clientMode 
     const activeCount = Math.max(0, totalCount - voidedCount)
     const gross = isCompleted ? Number(p.total_amount || 0) : 0
     const isFreeOrPr = gross === 0 || p.added_by === 'pr_comp'
-    const feePerUnit = isFreeOrPr ? 0 : Number(p.seat_categories?.service_fee ?? tList[0]?.seat_categories?.service_fee ?? 220)
+    const feePerUnit = isFreeOrPr ? 0 : Number(p.fee_per_person ?? p.seat_categories?.service_fee ?? tList[0]?.seat_categories?.service_fee ?? 220)
     const grossFee = isFreeOrPr ? 0 : Math.min(gross, feePerUnit * totalCount)
     const grossTicket = Math.max(0, gross - grossFee)
     const netTicket = isCompleted && totalCount ? (p.netTicketSales ?? Math.round((grossTicket * activeCount) / totalCount)) : 0

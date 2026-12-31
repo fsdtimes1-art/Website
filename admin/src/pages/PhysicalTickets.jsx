@@ -1,3 +1,4 @@
+import EventSelect from '../components/EventSelect'
 // admin/src/pages/PhysicalTickets.jsx
 //
 // Physical Ticketing hub — 4-tab interface:
@@ -188,15 +189,12 @@ function OverviewTab({ stats, batches, loadingStats, loadingBatches, onDownloadP
       {/* Event filter + section label */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '10px' }}>
         <p style={{ ...S.label, margin: 0 }}>Print Batches ({filteredBatches.length})</p>
-        <select
+        <EventSelect events={events} placeholder="All Events"
           className="input"
           value={filterEventId}
-          onChange={e => setFilterEventId(e.target.value)}
+          onValue={next => setFilterEventId(next)}
           style={{ fontSize: '12px', padding: '7px 12px', maxWidth: '240px' }}
-        >
-          <option value="">All Events</option>
-          {events.map(ev => <option key={ev.id} value={ev.id}>{ev.name}</option>)}
-        </select>
+         />
       </div>
 
       <a href="/?view=paper" style={{display:'inline-block',marginBottom:18,color:'var(--gold)'}}>Distributor balances and collection history &rarr;</a>
@@ -401,17 +399,12 @@ function GeneratorTab({ events, onCreated, onToast }) {
           {/* Event */}
           <div>
             <label style={S.label}>Event</label>
-            <select
+            <EventSelect events={events} placeholder="— Select event —"
               className="input"
               value={form.eventId}
-              onChange={e => handleEventChange(e.target.value)}
+              onValue={next => handleEventChange(next)}
               required
-            >
-              <option value="">— Select event —</option>
-              {events.map(ev => (
-                <option key={ev.id} value={ev.id}>{ev.name}</option>
-              ))}
-            </select>
+             />
           </div>
 
           {/* Category */}
@@ -964,16 +957,11 @@ function ActivationTab({ batches, onToast, onRefresh }) {
         <div style={{ ...S.card, padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
           <div>
             <label style={S.label}>Select Event</label>
-            <select
+            <EventSelect events={batchEvents} placeholder="— Choose Event —"
               className="input"
               value={bulkEventId}
-              onChange={e => setBulkEventId(e.target.value)}
-            >
-              <option value="">— Choose Event —</option>
-              {batchEvents.map(ev => (
-                <option key={ev.id} value={ev.id}>{ev.name}</option>
-              ))}
-            </select>
+              onValue={next => setBulkEventId(next)}
+             />
           </div>
 
           {bulkEventId && (

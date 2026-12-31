@@ -1,3 +1,4 @@
+import EventSelect from '../components/EventSelect'
 import {EventChecklist} from '../components/OrderTools'
 import {CalendarPlus, ScanLine, RefreshCw, FileDown, ClipboardCheck, MessageCircle, Clock, Flag} from 'lucide-react'
 import {useState,useEffect} from 'react'
@@ -72,9 +73,7 @@ export default function Dashboard(){
   return <div className="ft-reports">
     <header><div><small>OPERATIONS</small><h1>{liveMode?'Event mode':'Event overview'}</h1></div>
       <div className="ft-actions">
-        <select aria-label="Select event" value={eventId} onChange={e=>{setData(null);setParams({view,event:e.target.value})}}>
-          <option value="">All events</option>{d?.eventsList.map(e=><option key={e.id} value={e.id}>{e.name}</option>)}
-        </select>
+        <EventSelect events={d?.eventsList} placeholder="All events" aria-label="Select event" value={eventId} onValue={next =>{setData(null);setParams({view,event:next})}} />
         <button onClick={()=>refresh(v=>v+1)}><RefreshCw size={15}/>Refresh</button>
         <button className="primary" aria-pressed={liveMode} onClick={()=>setParams({view:liveMode?'electronic':'live',event:eventId})}>{liveMode?'Exit event mode':'Event mode'}</button>
         {!liveMode && <button disabled={!d} onClick={async()=>{try{download(await closingPdf(eventId),'closing.pdf')}catch(err){setError(err.message)}}}><FileDown size={16}/>Closing PDF</button>}

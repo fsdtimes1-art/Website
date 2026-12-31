@@ -80,7 +80,7 @@ async function generateTicketPDF(tickets, event, category, options = {}) {
     doc.moveTo(24,340).lineTo(356,340).lineWidth(0.7).stroke(lineCol)
 
     const priceText = options.isPr ? 'PKR 0 (COMPLIMENTARY)' : (category?.price != null ? `PKR ${Number(category.price).toLocaleString('en-PK')}` : 'CONFIRMED')
-    field('TICKET PRICE',priceText,24,352,200)
+    field(category?.people_per_package>1 && !options.isPr?'PACKAGE PRICE ('+category.people_per_package+' PEOPLE)':'TICKET PRICE',priceText,24,352,200)
     doc.roundedRect(244,354,112,24,12).fill('#ECFDF5').stroke('#A7F3D0')
     line('CONFIRMED',244,361,112,9.5,'#047857',true,'center')
 

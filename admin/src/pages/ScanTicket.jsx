@@ -1,3 +1,4 @@
+import EventSelect from '../components/EventSelect'
 // admin/src/pages/ScanTicket.jsx
 //
 // Universal gate scanner — handles online e-tickets AND physical tickets.
@@ -903,17 +904,12 @@ export default function ScanTicket() {
           {/* Event Lock Selector */}
           <div className="event-lock" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <span style={{ fontSize: '11px', color: 'var(--gray-mid)', fontWeight: '600', textTransform: 'uppercase' }}>🔒 Event Lock:</span>
-            <select
+            <EventSelect events={events} placeholder="All Events (Unlocked)"
               className="input"
               disabled={!!events[0]?.locked} value={lockedEventId}
-              onChange={e => setLockedEventId(e.target.value)}
+              onValue={next => setLockedEventId(next)}
               style={{ fontSize: '12px', padding: '6px 10px', width: 'auto', minWidth: '170px', borderColor: lockedEventId ? 'rgba(245,158,11,0.45)' : undefined }}
-            >
-              <option value="">All Events (Unlocked)</option>
-              {events.map(ev => (
-                <option key={ev.id} value={ev.id}>{ev.name}</option>
-              ))}
-            </select>
+             />
           </div>
           {/* Auto-Scan Mode toggle */}
           <label style={{
@@ -1404,15 +1400,12 @@ export default function ScanTicket() {
               <label style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1.5px', textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>
                 Event *
               </label>
-              <select
+              <EventSelect events={events} placeholder="— Select event —"
                 className="input"
                 value={sessionForm.eventId}
-                onChange={e => setSessionForm(f => ({ ...f, eventId: e.target.value }))}
+                onValue={next => setSessionForm(f => ({ ...f, eventId: next }))}
                 required
-              >
-                <option value="">— Select event —</option>
-                {events.map(ev => <option key={ev.id} value={ev.id}>{ev.name}</option>)}
-              </select>
+               />
             </div>
 
             <div style={{ marginBottom: '22px' }}>

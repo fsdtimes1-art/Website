@@ -8,7 +8,7 @@ function electronic(p,items,feePerUnit=220){
   const voided=items.filter(t=>t.voided).length;
   const entered=items.filter(t=>t.scanned&&!t.voided).length;
   const isFreeOrPr=gross===0||p.added_by==='pr_comp';
-  const grossServiceFee=isFreeOrPr?0:Math.min(gross,Number(feePerUnit||0)*count);
+  const grossServiceFee=isFreeOrPr?0:Math.min(gross,Number(p.fee_per_person??feePerUnit??0)*count);
   const grossTicketSales=Math.max(0,gross-grossServiceFee);
   const activeCount=Math.max(0,count-voided);
   const netTicketSales=count?Math.round(grossTicketSales*activeCount/count):0;
@@ -159,8 +159,8 @@ async function report(eventId, range = 'all') {
     }
   }
   const data=await Promise.all([
-    rows('events','id,name,date,is_active',false),
-    rows('purchases','id,event_id,category_id,quantity,total_amount,added_by,status,transaction_ref,proof_digest,late_submission,transfer_ref,email_status,lemon_order_id,created_at,utm_source'),
+    rows('events','id,name,date,end_time,is_active',false),
+    rows('purchases','id,event_id,category_id,quantity,fee_per_person,total_amount,added_by,status,transaction_ref,proof_digest,late_submission,transfer_ref,email_status,lemon_order_id,created_at,utm_source'),
     rows('tickets','id,event_id,purchase_id,voided,scanned'),
     rows('physical_tickets','id,event_id,batch_id,seat_category_id,status,scanned,assigned_to,activation_price'),
     rows('physical_ticket_batches','id,event_id,batch_tag,assigned_to'),

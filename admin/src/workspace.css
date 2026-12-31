@@ -245,3 +245,39 @@
   .order-tabs .mobile-order-filter { display:block; grid-column:1/-1; }
   .order-tabs button:not([data-queue="review"],[data-queue="risk"]) { display:none; }
 }
+.package-settings {
+  display:grid; grid-template-columns:1fr 1.2fr 1.6fr; gap:12px; align-items:center;
+  margin-top:14px; padding:14px; background:#1c1914; border:1px solid #43351f; border-radius:10px;
+  font-size:12px; color:#ddd; line-height:1.5;
+}
+.package-settings input { margin-top:6px; }
+.package-settings strong { color:var(--gold); }
+@media(max-width:880px) { .package-settings { grid-template-columns:1fr; } }
+
+/* Keep the archive independent of the current filter and of form submission. */
+.event-select { min-width:0; max-width:100%; }
+.event-select-row { display:flex; align-items:stretch; gap:7px; min-width:0; }
+.workspace .event-select-row select { min-width:0 !important; flex:1 1 auto; width:100%; text-overflow:ellipsis; }
+.workspace .event-select .event-expand {
+  flex:0 0 40px; min-height:40px; display:grid; place-items:center; cursor:pointer;
+  color:var(--gold); border:1px solid #584327; border-radius:9px; background:#211a10; padding:0;
+}
+.workspace .event-expand:is(:hover,[aria-expanded=true]) { background:var(--gold); color:#111; }
+.event-archive {
+  margin-top:7px; border-radius:10px; border:1px solid #3e3930; padding:6px;
+  background:#151515; overflow-y:auto; max-height:min(270px,45vh); overscroll-behavior:contain;
+  contain:inline-size;
+}
+.event-archive strong { display:block; padding:7px 9px; color:var(--gold); font-size:12px; }
+.workspace .event-archive button {
+  display:block; width:100%; text-align:left; padding:9px; cursor:pointer; border:0;
+  background:none; border-radius:6px; font:500 13px/1.4 var(--font-body); color:#eee;
+  white-space:normal; overflow-wrap:anywhere;
+}
+.workspace .event-archive button:is(:hover,[aria-pressed=true]) { background:#322719; }
+.event-archive time { display:block; color:#bababa; font-size:12px; }
+.ft-actions .event-select, .orders-page > div > .event-select, .event-lock .event-select { width:min(290px,100%); }
+@media(max-width:768px) {
+  .workspace .event-select { width:100%; grid-column:1/-1; }
+  .workspace .event-select .event-expand { min-height:44px; flex-basis:44px; }
+}

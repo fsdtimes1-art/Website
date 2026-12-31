@@ -1,3 +1,5 @@
+import {isCurrentEvent} from '../lib/eventDates.mjs'
+import EventSelect from '../components/EventSelect'
 import { useEffect, useState } from 'react'
 import { getAdminEvents, previewCampaign, sendCampaign } from '../lib/api'
 
@@ -40,7 +42,7 @@ export default function Promotions() {
       .then((list) => {
         const arr = list || []
         setEvents(arr)
-        const firstActive = arr.find(e => e.is_active) || arr[0]
+        const firstActive = arr.find(e=>isCurrentEvent(e))
         if (firstActive) setEventId(firstActive.id)
       })
       .catch(err => setError(err.message))
@@ -124,13 +126,7 @@ export default function Promotions() {
         <div className="card" style={{ padding: '24px', display: 'grid', gap: '18px' }}>
           <div>
             <label style={labelStyle}>1. Target Event (What are you promoting / recovering?)</label>
-            <select className="input" value={eventId} onChange={e => setEventId(e.target.value)} required>
-              {events.map(ev => (
-                <option key={ev.id} value={ev.id}>
-                  {ev.name} {ev.is_active ? '(Live)' : '(Hidden)'}
-                </option>
-              ))}
-            </select>
+            <EventSelect events={events} placeholder="Select event" className="input" value={eventId} onValue={next => {setEventId(next);if(next===sourceEventId)setSourceEventId('')}} required />
           </div>
 
           <div>
@@ -167,12 +163,7 @@ export default function Promotions() {
           {(audience === 'past_buyers' || audience === 'both') && (
             <div>
               <label style={labelStyle}>Filter Past Buyers From (Optional)</label>
-              <select className="input" value={sourceEventId} onChange={e => setSourceEventId(e.target.value)}>
-                <option value="">All Previous Events</option>
-                {events.filter(e => e.id !== eventId).map(ev => (
-                  <option key={ev.id} value={ev.id}>{ev.name}</option>
-                ))}
-              </select>
+              <EventSelect events={events.filter(e=>e.id!==eventId)} placeholder="All Previous Events" className="input" value={sourceEventId} onValue={next => setSourceEventId(next)} />
             </div>
           )}
 

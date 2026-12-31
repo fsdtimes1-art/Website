@@ -1,4 +1,4 @@
-const {quote}=require('../services/pricing')
+const {quote,packageSize,personFee}=require('../services/pricing')
 const express  = require('express');
 const router   = express.Router();
 const crypto   = require('crypto');
@@ -28,13 +28,8 @@ function isDirectTransferConfigured(ev) {
 
 const VARIANT_ID = '1738929';
 
-const DEFAULT_SERVICE_FEE = 220;
 function feesFor(category, quantity) {
-  const configuredFee = category?.service_fee == null ? NaN : Number(category.service_fee);
-  const feePerCategoryUnit = Number.isFinite(configuredFee) && configuredFee >= 0
-    ? configuredFee
-    : DEFAULT_SERVICE_FEE;
-  return feePerCategoryUnit * Number(quantity);
+  return Math.round(personFee(category)*quantity*100)/100;
 }
 
 // Must mirror client/src/lib/api.js computeDiscountAmount
@@ -120,6 +115,8 @@ router.post('/validate-promo', promoLimiter, async (req, res) => {
         .eq('id', categoryId)
         .maybeSingle();
       if (cat) {
+        if(cat.event_id!==eventId || !Number.isSafeInteger(Number(quantity)) || Number(quantity)<1 || Number(quantity)%packageSize(cat))
+          return res.status(400).json({error:'Select a complete ticket package.'})
         const sub = quote(cat,Number(quantity||1)).subtotal;
         const evDisc = discountFor(sub, cat.events?.discounts || [], cat.events, Number(quantity || 1));
         afterEventSubtotal = Math.max(sub - evDisc, 0);
@@ -313,6 +310,9 @@ router.post('/create-whatsapp-order', reserveLimiter, async (req, res) => {
     if (await isBlockedBuyer(buyerEmail, buyerPhone)) {
       return res.status(403).json({ error: 'Booking unavailable for this contact. Please contact support.' });
     }
+    if(qty%packageSize(category)!==0) return res.status(400).json({error:'Select a complete ticket package.'})
+    if(req.body.expectedFee!=null && Number(req.body.expectedFee)!==feesFor(category,qty))
+      return res.status(409).json({error:'Ticket price changed. Refresh and review your new total.'})
     const {subtotal,units,saving}=quote(category,qty)
     if(req.body.expectedSubtotal!=null && Math.abs(Number(req.body.expectedSubtotal)-subtotal)>0.001)
       return res.status(409).json({error:'Ticket price changed. Refresh and review your new total.'});
@@ -337,7 +337,7 @@ router.post('/create-whatsapp-order', reserveLimiter, async (req, res) => {
         status:         'whatsapp_pending',
         alert_id: crypto.randomUUID(), alert_status:'pending',
         ticket_names:   ticketNames.map(n => n.trim()),
-        managed_checkout: true, early_units:units, early_saving:saving,
+        managed_checkout: true, people_per_package:packageSize(category), fee_per_person:personFee(category), early_units:units, early_saving:saving,
         claimed_promo_id: promoRes.promo?.id || null,
         promo_code: promoRes.promoCode || null,
         promo_discount: promoRes.promoDiscount || 0,
@@ -410,6 +410,9 @@ router.post('/direct-transfer/reserve', reserveLimiter, async (req, res) => {
     }
 
     // Validate promo code before reserving seats
+    if(qty%packageSize(category)!==0) return res.status(400).json({error:'Select a complete ticket package.'})
+    if(req.body.expectedFee!=null && Number(req.body.expectedFee)!==feesFor(category,qty))
+      return res.status(409).json({error:'Ticket price changed. Refresh and review your new total.'})
     const {subtotal,units,saving}=quote(category,qty)
     if(req.body.expectedSubtotal!=null && Math.abs(Number(req.body.expectedSubtotal)-subtotal)>0.001)
       return res.status(409).json({error:'Ticket price changed. Refresh and review your new total.'});
@@ -435,6 +438,7 @@ router.post('/direct-transfer/reserve', reserveLimiter, async (req, res) => {
       instructions:   event.direct_transfer_instructions || '',
       eventName:      event.name,
       categoryName:   category.name,
+      packages:qty/packageSize(category),peoplePerPackage:packageSize(category),
       quantity:       qty,
       subtotal, earlyUnits:units, earlySaving:saving,
       discountAmount,
@@ -460,7 +464,7 @@ router.post('/direct-transfer/reserve', reserveLimiter, async (req, res) => {
         transfer_ref:                   transferRef,
         hold_expires_at:                holdExpiresAt,
         transfer_instructions_snapshot: instructionsSnapshot,
-        managed_checkout: true, early_units:units, early_saving:saving,
+        managed_checkout: true, people_per_package:packageSize(category), fee_per_person:personFee(category), early_units:units, early_saving:saving,
         claimed_promo_id: promoRes.promo?.id || null,
         promo_code: promoRes.promoCode || null,
         promo_discount:                 promoRes.promoDiscount || 0,
@@ -529,10 +533,13 @@ router.post('/claim-free', reserveLimiter, async (req, res) => {
       return res.status(400).json({ error: `Maximum ${maxPerOrder} ticket(s) allowed per order` });
     }
 
+    if(qty%packageSize(category)!==0) return res.status(400).json({error:'Select a complete ticket package.'})
+    if(req.body.expectedFee!=null && Number(req.body.expectedFee)!==feesFor(category,qty))
+      return res.status(409).json({error:'Ticket price changed. Refresh and review your new total.'})
     const {subtotal,units,saving}=quote(category,qty)
     if(req.body.expectedSubtotal!=null && Math.abs(Number(req.body.expectedSubtotal)-subtotal)>0.001)
       return res.status(409).json({error:'Ticket price changed. Refresh and review your new total.'});
-    const discountAmount = discountFor(subtotal, event.discounts);
+    const discountAmount = discountFor(subtotal, event.discounts, event, qty);
     const afterEvDisc    = Math.max(subtotal - discountAmount, 0);
     const promoRes       = await resolvePromo(eventId, promoCode, afterEvDisc, qty);
     if (!promoRes.ok) return res.status(400).json({ error: promoRes.error });
@@ -560,7 +567,7 @@ router.post('/claim-free', reserveLimiter, async (req, res) => {
         ticket_names:   ticketNames.map(n => n.trim()),
         access_token:   accessToken,
         transfer_ref:   transferRef,
-        managed_checkout: true, early_units:units, early_saving:saving,
+        managed_checkout: true, people_per_package:packageSize(category), fee_per_person:personFee(category), early_units:units, early_saving:saving,
         claimed_promo_id: promoRes.promo?.id || null,
         promo_code: promoRes.promoCode || null,
         promo_discount: promoRes.promoDiscount || 0,

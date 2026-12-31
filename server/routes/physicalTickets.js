@@ -120,7 +120,7 @@ router.get('/batches', async (req, res) => {
       .from('physical_ticket_batches')
       .select(`
         *,
-        events          (id, name, date, venue),
+        events          (id, name, date, end_time, is_active, venue),
         seat_categories (id, name, price)
       `)
       .order('created_at', { ascending: false });
@@ -445,7 +445,7 @@ router.get('/batches/:id/pdf', async (req, res) => {
     // ── Fetch batch + relations ───────────────────────────────
     const { data: batch, error: bErr } = await supabase
       .from('physical_ticket_batches')
-      .select(`*, events(id,name,date,venue), seat_categories(id,name)`)
+      .select(`*, events(id,name,date,end_time,is_active,venue), seat_categories(id,name)`)
       .eq('id', batchId)
       .single();
 

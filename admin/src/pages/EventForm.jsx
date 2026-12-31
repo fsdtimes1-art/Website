@@ -2,7 +2,7 @@ import { useEffect, useState, useRef } from 'react'
 import { useParams, useNavigate }      from 'react-router-dom'
 import { getAdminEvents, createEvent, updateEvent, deleteCategory, getEventPromos, createEventPromo, toggleEventPromo, deleteEventPromo, getEventWaitlist, notifyEventWaitlist, uploadEventArtwork } from '../lib/api'
 
-const EMPTY_CAT      = { name: '', price: '', service_fee: '220', total_seats: '' }
+const EMPTY_CAT      = { name: '', price: '', service_fee: '220', people_per_package:'1', fee_discount:'0', total_seats: '' }
 const EMPTY_DISCOUNT = { id: null, label: '', type: 'flat', value: '' }
 
 function emptyForm() {
@@ -167,6 +167,9 @@ export default function EventForm() {
                 name:        c.name,
                 price:       String(c.price),
                 service_fee: String(c.service_fee ?? 220),
+                people_per_package:String(c.people_per_package??1),
+                fee_discount:String(c.fee_discount??0),
+                is_hidden:!!c.is_hidden, unlock_code:c.unlock_code||'', price_phases:c.price_phases||[],
                 total_seats: String(c.total_seats),
                 sold_seats:  c.sold_seats,
               }))
@@ -412,6 +415,11 @@ export default function EventForm() {
                             return `Category ${i+1}: valid price is required.`
       if (c.service_fee === '' || isNaN(Number(c.service_fee)) || Number(c.service_fee) < 0)
                             return `Category ${i+1}: service fee must be zero or more.`
+      const size=Number(c.people_per_package), discount=Number(c.fee_discount)
+      if(!Number.isInteger(size)||size<1||size>Math.min(50,Number(form.max_tickets_per_order||10))||size>Number(c.total_seats))
+        return 'Check people per package for '+c.name+'. It must fit capacity and the maximum tickets per order.'
+      if(!Number.isInteger(discount)||discount<0||discount>Number(c.service_fee))
+        return 'Fee discount for '+c.name+' must be between 0 and the per-person fee.'
       if (!c.total_seats || isNaN(Number(c.total_seats)) || Number(c.total_seats) < 1)
                             return `Category ${i+1}: seat count must be at least 1.`
       if (c.sold_seats > 0 && Number(c.total_seats) < Number(c.sold_seats))
@@ -457,6 +465,8 @@ export default function EventForm() {
         name:        c.name.trim(),
         price:       Number(c.price),
         service_fee: Number(c.service_fee),
+        people_per_package:Number(c.people_per_package), fee_discount:Number(c.fee_discount),
+        is_hidden:!!c.is_hidden, unlock_code:c.unlock_code||null, price_phases:c.price_phases||[],
         total_seats: Number(c.total_seats),
         sort_order:  idx,
       })),
@@ -1434,24 +1444,38 @@ function CategoryRow({ cat, index, total, onChange, onRemove, onMove }) {
             value={cat.name} onChange={e => onChange(index, e)} />
         </div>
         <div>
-          <label style={catLabelStyle}>Price (PKR) *</label>
+          <label style={catLabelStyle}>{Number(cat.people_per_package)>1?'Package price (PKR)':'Price (PKR)'} *</label>
           <input className="input" name="price" type="number"
             placeholder="5000" value={cat.price}
             onChange={e => onChange(index, e)} min="0" />
         </div>
         <div>
-          <label style={catLabelStyle}>Service Fee (PKR) *</label>
+          <label style={catLabelStyle}>Fee / person (PKR) *</label>
           <input className="input" name="service_fee" type="number"
             placeholder="220" value={cat.service_fee}
             onChange={e => onChange(index, e)} min="0" step="1" />
         </div>
         <div>
-          <label style={catLabelStyle}>Total Seats *</label>
+          <label style={catLabelStyle}>Total seats (people) *</label>
           <input className="input" name="total_seats" type="number"
             placeholder="100" value={cat.total_seats}
             onChange={e => onChange(index, e)} min={hasSales ? cat.sold_seats : 1}
             title={hasSales ? `Minimum ${cat.sold_seats} (already sold). You can increase seats anytime.` : ''} />
         </div>
+      </div>
+      <div className="package-settings compact-fields">
+        <label>People per package
+          <input className="input" type="number" min="1" max="50" step="1" name="people_per_package"
+            value={cat.people_per_package} onChange={e=>onChange(index,e)} required/>
+        </label>
+        <label>Fee discount / person (PKR)
+          <input className="input" type="number" min="0" max={Number(cat.service_fee)||0} step="1" name="fee_discount"
+            value={cat.fee_discount} onChange={e=>onChange(index,e)} placeholder="0"/>
+        </label>
+        {Number(cat.people_per_package)>0 && <div>
+          <strong>{Number(cat.people_per_package)} QR ticket(s) · PKR {Math.max(0,(Number(cat.service_fee)-Number(cat.fee_discount))*Number(cat.people_per_package)).toLocaleString()} fee per package</strong>
+          <p>{Math.floor(Number(cat.total_seats||0)/Number(cat.people_per_package))} full packages at total capacity. Prices cover the whole package. Limits count people.</p>
+        </div>}
       </div>
       <div style={{ display:'flex', flexWrap:'wrap', gap:'12px', alignItems:'center', marginTop:'10px', paddingTop:'10px', borderTop:'1px solid rgba(255,255,255,0.06)' }}>
         <label style={{ display:'flex', alignItems:'center', gap:'6px', fontSize:'12px', color:'var(--gray-light)', cursor:'pointer' }}>

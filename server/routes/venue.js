@@ -47,7 +47,7 @@ router.use(adminAuth, requireAdmin);
 router.get('/events', async (_req, res) => {
   try {
     const [evRes, catRes, tRes, ptRes, passRes, runsRes] = await Promise.all([
-      supabase.from('events').select('id, name, date, venue, is_active, dynamic_qr, offline_wallet, venue_state, venue_run, venue_started_at, venue_synced_at, venue_started_by').order('date', { ascending: false }),
+      supabase.from('events').select('id, name, date, end_time, venue, is_active, dynamic_qr, offline_wallet, venue_state, venue_run, venue_started_at, venue_synced_at, venue_started_by').order('date', { ascending: false }),
       supabase.from('seat_categories').select('id, event_id, name, price, total_seats, sold_seats'),
       supabase.from('tickets').select('id, event_id, seat_category_id, scanned, voided, dynamic_qr, wallet_digest'),
       supabase.from('physical_tickets').select('id, event_id, seat_category_id, status, scanned'),

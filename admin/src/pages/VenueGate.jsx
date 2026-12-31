@@ -1,3 +1,5 @@
+import {isCurrentEvent} from '../lib/eventDates.mjs'
+import EventSelect from '../components/EventSelect'
 import { useEffect, useState } from 'react'
 import { getVenueEvents, startVenueHandover, getVenueEventReport } from '../lib/api'
 
@@ -23,7 +25,7 @@ export default function VenueGate() {
     try {
       const data = await getVenueEvents()
       setEvents(data || [])
-      if (!selectedId && data?.length) setSelectedId(data[0].id)
+      if (!data?.some(e=>e.id===selectedId)) setSelectedId(data?.find(e=>isCurrentEvent(e))?.id||'')
     } catch (err) {
       setError(err.message)
     } finally {
@@ -104,16 +106,12 @@ export default function VenueGate() {
         </div>
 
         <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-          <select
+          <EventSelect events={events} placeholder="Select event"
             className="input"
             value={selectedId}
-            onChange={e => setSelectedId(e.target.value)}
+            onValue={next => setSelectedId(next)}
             style={{ minWidth: '240px', fontSize: '13px' }}
-          >
-            {events.map(ev => (
-              <option key={ev.id} value={ev.id}>{ev.name}</option>
-            ))}
-          </select>
+           />
           <button type="button" onClick={load} className="btn-ghost" style={{ padding: '10px 14px', fontSize: '12px' }}>
             ↻ Refresh
           </button>

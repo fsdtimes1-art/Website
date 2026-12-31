@@ -1,3 +1,5 @@
+import EventSelect from '../components/EventSelect'
+import {ftReference,matchesFT} from '../lib/orderSearch.mjs'
 import OrderTools, {RiskAlerts} from '../components/OrderTools'
 import OrderActivity, { PaymentMatches } from '../components/OrderActivity'
 import { useLocation } from 'react-router-dom'
@@ -59,6 +61,8 @@ export default function Purchases() {
 
   const selectedEvent      = events.find(ev => ev.id === form.eventId)
   const availableCategories = selectedEvent?.seat_categories || []
+  const manualCategory=availableCategories.find(c=>c.id===form.categoryId)
+  const packageSize=Number(manualCategory?.people_per_package||1)
 
   useEffect(() => {
     getAdminEvents()
@@ -101,8 +105,10 @@ export default function Purchases() {
     {key:'holds',label:'Waiting for proof'},
     {key:'closed',label:'Expired / rejected'}
   ]
+  const reference=statusFilter==='bank'?'':ftReference(search)
   const filtered = purchases.filter(p => {
     if (p.added_by === 'onspot_physical' || p.status === 'event_pass') return false
+    if(reference && matchesFT(p,reference)) return true
     if(statusFilter==='bank')return ['completed','under_review','correction_requested'].includes(p.status)&&p.transaction_ref?.trim().toUpperCase()===search.trim().toUpperCase()
     if (statusFilter === 'risk' && !(p.risk_signals?.length || p.duplicate_image || p.duplicate_tx_ref_warning)) return false
     if (statusFilter === 'duplicates' && !p.duplicate_image && !p.duplicate_tx_ref_warning) return false
@@ -125,7 +131,7 @@ export default function Purchases() {
       if (new Date(p.created_at) > to) return false
     }
     if (!search.trim()) return true
-    const q = search.toLowerCase()
+    const q = search.trim().toLowerCase()
     return (
       p.id?.toLowerCase().includes(q) || p.buyer_name?.toLowerCase().includes(q)      ||
       p.buyer_email?.toLowerCase().includes(q)     ||
@@ -252,7 +258,7 @@ export default function Purchases() {
       const created = await createManualSale({
         eventId:    form.eventId,
         categoryId: form.categoryId,
-        quantity:   Number(form.quantity),
+        quantity:   Number(form.quantity)*packageSize,
         buyerName:  form.buyerName,
         buyerEmail: form.buyerEmail,
         buyerPhone: form.buyerPhone,
@@ -381,7 +387,7 @@ export default function Purchases() {
             transition: 'all 0.15s', display: 'flex', alignItems: 'center', gap: '6px',
             opacity: filtered.length === 0 ? 0.4 : 1,
           }}
-          title="Export clean Client Settlement Excel (excludes PKR 220 service fees)"
+          title="Export clean Client Settlement Excel (excludes actual service fees)"
         >
           📊 Client Excel (Excl. Fee)
         </button>
@@ -552,18 +558,13 @@ export default function Purchases() {
         display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap', alignItems: 'center',
       }}>
         {/* Event filter */}
-        <select
+        <EventSelect events={events} placeholder="All Events"
           aria-label="Filter orders by event"
           value={eventId}
-          onChange={e => setEventId(e.target.value)}
+          onValue={next => setEventId(next)}
           className="input"
           style={{ width: 'auto', minWidth: '220px', cursor: 'pointer' }}
-        >
-          <option value="">All Events</option>
-          {events.map(ev => (
-            <option key={ev.id} value={ev.id}>{ev.name}</option>
-          ))}
-        </select>
+         />
 
         {/* Search */}
         <div style={{ position: 'relative', flex: 1, minWidth: '200px', maxWidth: '340px' }}>
@@ -576,9 +577,16 @@ export default function Purchases() {
           <input
             className="input"
             aria-label="Search orders"
-            placeholder="Search name, email, phone, seat…"
+            placeholder="FT-… / buyer / phone / seat"
             value={search}
-            onChange={e => setSearch(e.target.value)}
+            onChange={e => {
+              const value=e.target.value
+              setSearch(value)
+              if(ftReference(value)){
+                setEventId('');setDateFrom('');setDateTo('')
+                if(statusFilter==='bank')setStatusFilter('all')
+              }
+            }}
             style={{ paddingLeft: '36px' }}
           />
         </div>
@@ -627,6 +635,7 @@ export default function Purchases() {
         </div>
       )}
 
+      {reference && <p style={{fontSize:13,color:'var(--gold)',marginBottom:12}}>Order reference matches include all statuses.</p>}
       {/* ── Table card ── */}
       <div style={{
         background: 'var(--black-2)', border: '1px solid rgba(255,255,255,0.06)',
@@ -1081,18 +1090,13 @@ export default function Purchases() {
               {/* Event */}
               <div>
                 <label style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1px', textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>Event *</label>
-                <select
+                <EventSelect events={events} placeholder="Select event…"
                   className="input"
                   value={form.eventId}
-                  onChange={e => setForm(f => ({ ...f, eventId: e.target.value, categoryId: '' }))}
+                  onValue={next => setForm(f => ({ ...f, eventId: next, categoryId: '' }))}
                   required
                   style={{ width: '100%', cursor: 'pointer' }}
-                >
-                  <option value="">Select event…</option>
-                  {events.map(ev => (
-                    <option key={ev.id} value={ev.id}>{ev.name}</option>
-                  ))}
-                </select>
+                 />
               </div>
 
               {/* Category */}
@@ -1109,7 +1113,7 @@ export default function Purchases() {
                   <option value="">Select category…</option>
                   {availableCategories.map(cat => (
                     <option key={cat.id} value={cat.id}>
-                      {cat.name} ({cat.total_seats - cat.sold_seats} left)
+                      {cat.name} ({cat.total_seats - cat.sold_seats} seats left{cat.people_per_package>1?' · '+cat.people_per_package+' per package':''})
                     </option>
                   ))}
                 </select>
@@ -1117,10 +1121,10 @@ export default function Purchases() {
 
               {/* Quantity */}
               <div>
-                <label style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1px', textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>Quantity * (up to 1000)</label>
+                <label style={{ color: 'var(--gray-mid)', fontSize: '10px', fontWeight: '600', letterSpacing: '1px', textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>{packageSize>1?'Packages · '+(Number(form.quantity)*packageSize)+' QR tickets':'Quantity * (up to 1000)'}</label>
                 <input
                   className="input"
-                  type="number" min="1" max="1000"
+                  type="number" min="1" max={Math.floor(1000/packageSize)}
                   value={form.quantity}
                   onChange={e => setForm(f => ({ ...f, quantity: e.target.value }))}
                   required
@@ -1175,7 +1179,7 @@ export default function Purchases() {
                   <span>
                     <strong style={{ color: '#a9f4ff' }}>PR / Complimentary Ticket (PKR 0)</strong>
                     <span style={{ display: 'block', color: 'var(--gray-mid)', fontSize: '11px' }}>
-                      Checked tickets are free. Otherwise the category price counts toward sales.
+                      Checked tickets are free. {packageSize>1?'Paid packages include the discounted per-person fee.':'Otherwise the category price counts toward sales.'}
                     </span>
                   </span>
                 </label>
@@ -1519,6 +1523,7 @@ function PurchaseRow({ purchase: p, onReversed, expanded, onToggle, displayAmoun
       </tr>
 
       {expanded && <tr><td colSpan={7}><OrderActivity order={p}/>
+          {p.people_per_package>1 && <p style={{padding:12,color:'var(--gold)'}}>{p.quantity/p.people_per_package} package(s) × {p.people_per_package} people · PKR {p.fee_per_person} fee per person</p>}
           <OrderTools order={p} onChange={onReversed}/>
           <div className="extra-actions">
           {p.status === 'completed' && (

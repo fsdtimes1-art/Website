@@ -1,3 +1,4 @@
+const {packageSize,personFee,packageFields}=require('../services/pricing')
 const express  = require('express');
 const router   = express.Router();
 const multer   = require('multer');
@@ -118,7 +119,7 @@ router.get('/waitlist-ready', requireAdmin, async (_req, res) => {
   try {
     const [{ data: waitlist, error: wErr }, { data: cats, error: cErr }] = await Promise.all([
       supabase.from('event_waitlist').select('id, event_id, category_id').eq('notified', false),
-      supabase.from('seat_categories').select('id, event_id, name, total_seats, sold_seats, events(id, name, is_active)'),
+      supabase.from('seat_categories').select('id, event_id, name, people_per_package, total_seats, sold_seats, events(id, name, is_active)'),
     ]);
     if (wErr) throw wErr;
     if (cErr) throw cErr;
@@ -128,7 +129,7 @@ router.get('/waitlist-ready', requireAdmin, async (_req, res) => {
       const cat = catMap.get(w.category_id);
       if (!cat || !cat.events?.is_active) continue;
       const avail = Number(cat.total_seats || 0) - Number(cat.sold_seats || 0);
-      if (avail <= 0) continue;
+      if (avail < packageSize(cat)) continue;
       if (!readyMap.has(w.event_id)) {
         readyMap.set(w.event_id, { eventId: w.event_id, eventName: cat.events.name, waiting: 0, seatsAvailable: 0, categories: new Set() });
       }
@@ -165,9 +166,9 @@ router.post('/collections',requireAdmin,async(req,res)=>{
 router.get('/events', async (req, res) => {
   try {
     if(req.role==='scanner'){
-      const {data,error}=await supabase.from('events').select('id,name,date,venue,is_active,seat_categories(id,name,price,sold_seats,total_seats)').order('date',{ascending:false});
+      const {data,error}=await supabase.from('events').select('id,name,date,end_time,venue,is_active').order('date',{ascending:false});
       if(error) throw error;
-      return res.json(data.filter(e=>!req.eventScope||req.eventScope===e.id).map(({id,name,date,venue,is_active})=>({id,name,date,venue,is_active,locked:!!req.eventScope})));
+      return res.json(data.filter(e=>!req.eventScope||req.eventScope===e.id).map(({id,name,date,end_time,venue,is_active})=>({id,name,date,end_time,venue,is_active,locked:!!req.eventScope})));
     }
     const {data,error}=await supabase.from('events').select('*, seat_categories(*)').order('date',{ascending:false});
     if(error) throw error;
@@ -293,7 +294,7 @@ router.post('/events', requireAdmin, async (req, res) => {
         event_id:    event.id,
         name:        c.name,
         price:       c.price,
-        service_fee: c.service_fee ?? 220,
+        service_fee: c.service_fee ?? 220, ...packageFields(c),
         total_seats: c.total_seats,
         sort_order:  c.sort_order ?? idx,
         is_hidden:   Boolean(c.is_hidden),
@@ -386,14 +387,16 @@ router.put('/events/:id', requireAdmin, async (req, res) => {
               error: `Total seats for "${cat.name}" cannot be less than already sold seats (${existingCat.sold_seats}).`,
             });
           }
-          await supabase
+          const {error:categoryError}=await supabase
             .from('seat_categories')
-            .update({ name: cat.name, price: cat.price, service_fee: cat.service_fee ?? 220, total_seats: cat.total_seats, sort_order: sortOrder, is_hidden: Boolean(cat.is_hidden), unlock_code: cat.unlock_code ? String(cat.unlock_code).trim() : null, price_phases: Array.isArray(cat.price_phases) ? cat.price_phases.filter(p => p && Number(p.price) >= 0) : [] })
-            .eq('id', cat.id);
+            .update({ name: cat.name, price: cat.price, service_fee: cat.service_fee ?? 220, ...packageFields(cat), total_seats: cat.total_seats, sort_order: sortOrder, is_hidden: Boolean(cat.is_hidden), unlock_code: cat.unlock_code ? String(cat.unlock_code).trim() : null, price_phases: Array.isArray(cat.price_phases) ? cat.price_phases.filter(p => p && Number(p.price) >= 0) : [] })
+            .eq('id', cat.id).eq('event_id',req.params.id);
+          if(categoryError)throw categoryError
         } else {
-          await supabase
+          const {error:categoryError}=await supabase
             .from('seat_categories')
-            .insert({ event_id: req.params.id, name: cat.name, price: cat.price, service_fee: cat.service_fee ?? 220, total_seats: cat.total_seats, sort_order: sortOrder, is_hidden: Boolean(cat.is_hidden), unlock_code: cat.unlock_code ? String(cat.unlock_code).trim() : null, price_phases: Array.isArray(cat.price_phases) ? cat.price_phases.filter(p => p && Number(p.price) >= 0) : [] });
+            .insert({ event_id: req.params.id, name: cat.name, price: cat.price, service_fee: cat.service_fee ?? 220, ...packageFields(cat), total_seats: cat.total_seats, sort_order: sortOrder, is_hidden: Boolean(cat.is_hidden), unlock_code: cat.unlock_code ? String(cat.unlock_code).trim() : null, price_phases: Array.isArray(cat.price_phases) ? cat.price_phases.filter(p => p && Number(p.price) >= 0) : [] });
+          if(categoryError)throw categoryError
         }
       }
     }
@@ -501,7 +504,7 @@ router.post('/events/:id/duplicate', requireAdmin, async (req, res) => {
         venue:       src.venue,
         is_active:   false,
         is_featured: false,
-        event_type: src.event_type,
+        event_type: src.event_type, max_tickets_per_order:src.max_tickets_per_order,
         discounts:   src.discounts || [],
       })
       .select()
@@ -514,7 +517,7 @@ router.post('/events/:id/duplicate', requireAdmin, async (req, res) => {
         event_id:    newEvent.id,
         name:        c.name,
         price:       c.price,
-        service_fee: c.service_fee ?? 220,
+        service_fee: c.service_fee ?? 220, ...packageFields(c),
         total_seats: c.total_seats,
         sold_seats:  0,
       }));
@@ -582,7 +585,7 @@ router.get('/purchases', requireAdmin, async (req, res) => {
       const activeTicketCount = Math.max(0, totalCount - voidedTicketCount);
       const grossAmt = Number(p.total_amount || 0);
       const isFreeOrPr = grossAmt === 0 || p.added_by === 'pr_comp';
-      const feePerUnit = isFreeOrPr ? 0 : Number(p.seat_categories?.service_fee ?? tList[0]?.seat_categories?.service_fee ?? 220);
+      const feePerUnit = isFreeOrPr ? 0 : Number(p.fee_per_person ?? p.seat_categories?.service_fee ?? tList[0]?.seat_categories?.service_fee ?? 220);
       const grossServiceFee = isFreeOrPr ? 0 : Math.min(grossAmt, feePerUnit * totalCount);
       const grossTicketSales = Math.max(0, grossAmt - grossServiceFee);
       const netTicketSales = totalCount ? Math.round((grossTicketSales * activeTicketCount) / totalCount) : 0;
@@ -646,7 +649,11 @@ router.post('/purchases/manual', requireAdmin, async (req, res) => {
     const qty = Number(quantity);
     if (!Number.isSafeInteger(qty) || qty<1 || qty>1000 || category.event_id!==eventId)
       return res.status(400).json({error:'Check quantity and category for this event.'});
-    const manualAmount=isPrTicket ? 0 : Number(category.price)*qty;
+    const size=packageSize(category)
+    if(qty%size) return res.status(400).json({error:'Select a complete ticket package.'})
+    const fee=isPrTicket?0:personFee(category)
+    // Keep the existing all-inclusive price for single manual sales.
+    const manualAmount=isPrTicket?0:Number(category.price)*(qty/size)+(size>1?fee*qty:0);
     const { data: purchase, error: purchaseError } = await supabase
       .from('purchases')
       .insert({
@@ -657,7 +664,7 @@ router.post('/purchases/manual', requireAdmin, async (req, res) => {
         category_id:  categoryId,
         quantity:     qty,
         managed_checkout:true,
-        total_amount: manualAmount,
+        total_amount: manualAmount, people_per_package:size, fee_per_person:fee,
         status:       'completed',
         added_by:     isPrTicket ? 'pr_comp' : 'manual',
         reviewed_by:req.adminAccount,reviewed_at:new Date().toISOString(),

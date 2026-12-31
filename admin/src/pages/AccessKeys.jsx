@@ -1,3 +1,4 @@
+import EventSelect from '../components/EventSelect'
 import Notifications from '../components/Notifications'
 import { useEffect, useState } from 'react'
 import { getAdminEvents, listSessions, endSession, getAccessKeys, createAccessKey, revokeAccessKey } from '../lib/api'
@@ -138,9 +139,7 @@ export default function AccessKeys() {
               <option value="scanner">📷 Gate Scanner (1-Hour Timer)</option>
             </select>
           </div>
-          {role==='scanner' && <select className="input" required aria-label="Scanner event" value={eventId} onChange={e=>setEventId(e.target.value)}>
-            <option value="">Choose scanner event</option>{events.map(e=><option key={e.id} value={e.id}>{e.name}</option>)}
-          </select>}
+          {role==='scanner' && <EventSelect events={events} placeholder="Choose scanner event" className="input" required aria-label="Scanner event" value={eventId} onValue={next =>setEventId(next)} />}
           {role === 'admin' && (
             <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', background: 'var(--black-3)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '8px', padding: '10px 12px', fontSize: '12px', color: 'var(--white)' }}>
               <input type="checkbox" checked={neverExpires} onChange={e => setNeverExpires(e.target.checked)} style={{ accentColor: 'var(--gold)', width: '16px', height: '16px' }} />
